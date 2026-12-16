@@ -467,12 +467,22 @@ fn preferred_rate(caps: &ClientCapabilities, source_rate: u32) -> u32 {
     // Prefer a rate that is an integer relative of the source, so the resampler has the easiest job.
     let sink = &caps.audio_sink;
     let mut best = *sink.pcm_sample_rates.first().unwrap_or(&48_000);
+    let mut best_related = source_rate % best == 0 || best % source_rate == 0;
     for &r in &sink.pcm_sample_rates {
-        let best_related = source_rate % best == 0 || best % source_rate == 0;
         let related = source_rate % r == 0 || r % source_rate == 0;
-        let better_related = related && !best_related;
-        if better_related || (!best_related && r > best && r <= source_rate) {
+        // Moving to a related rate from an unrelated one is always an improvement, regardless of
+        // magnitude -- an unrelated `best` never earned its spot. Otherwise (both related, or both
+        // unrelated) the tie-break is the higher rate at or below the source: once `best` is
+        // related, this must still compare against other related rates only, or a larger unrelated
+        // rate could displace it -- the exact regression this guard exists to prevent.
+        let improves = match (related, best_related) {
+            (true, false) => true,
+            (true, true) | (false, false) => r > best && r <= source_rate,
+            (false, true) => false,
+        };
+        if improves {
             best = r;
+            best_related = related;
         }
     }
     best
@@ -807,5 +817,31 @@ mod tests {
         let selection = Selection { video: Some(0), audio: None, subtitle: None };
         let outcome = plan(&source, selection, &ClientCapabilities::reference_native());
         assert_eq!(outcome.video, VideoPath::Copy);
+    }
+
+    #[test]
+    fn preferred_rate_never_drops_an_already_related_best_for_an_unrelated_rate() {
+        // A 176,400 Hz source has an exact 4:1 integer divisor (44,100 Hz) available; nothing later
+        // in the sink's own rate list -- all unrelated to 176,400 -- may displace it.
+        let mut caps = ClientCapabilities::reference_native();
+        caps.audio_sink.pcm_sample_rates = vec![44_100, 48_000, 96_000, 192_000];
+        assert_eq!(preferred_rate(&caps, 176_400), 44_100);
+    }
+
+    #[test]
+    fn preferred_rate_still_prefers_a_higher_related_rate_over_a_lower_one() {
+        // Once the running best is already related to the source, a *later, higher* related rate
+        // must still be able to replace it -- only an unrelated rate may never displace a related
+        // best. A 192 kHz source relates to 48 kHz (4:1) and 96 kHz (2:1) alike; the closer, higher
+        // one should win.
+        let mut caps = ClientCapabilities::reference_native();
+        caps.audio_sink.pcm_sample_rates = vec![44_100, 48_000, 96_000];
+        assert_eq!(preferred_rate(&caps, 192_000), 96_000);
+
+        // The same shape with the sink's real hd_avr rate list and a 384 kHz source: 48/96/192 kHz
+        // are all related (384 is a multiple of each), and the ladder must climb all the way to the
+        // highest, not stop at the first one it meets.
+        caps.audio_sink = lumen_caps::AudioSinkCaps::hd_avr("AVR");
+        assert_eq!(preferred_rate(&caps, 384_000), 192_000);
     }
 }
