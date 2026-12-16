@@ -39,20 +39,27 @@ class ResumeStore(context: Context) {
     }
 
     /**
-     * The content key for a MediaStore id, if it has already been computed.
+     * The content key for a playable item's Uri, if it has already been computed.
      *
      * Computing a sketch reads three megabytes, which is far too slow to do on the tap that starts
-     * playback. Caching it against the MediaStore id makes it a once-per-file cost: the first play of
-     * a file has nothing to resume anyway, and every play after that is instant.
+     * playback. Caching it against the Uri makes it a once-per-file cost: the first play of a file
+     * has nothing to resume anyway, and every play after that is instant.
+     *
+     * Keyed by the full Uri string rather than [dev.lumen.player.library.MediaItem.id]: a MediaStore
+     * row's id is a real, system-assigned unique number, but an externally-opened file (handed over
+     * via `ACTION_VIEW`, with no MediaStore row of its own) has no such id to offer, and synthesizing
+     * one by hashing the Uri is not collision-safe -- distinct Uris can and do share a 32-bit Java
+     * string hash (`"Aa"` and `"BB"` are the textbook example). Two colliding externally-opened files
+     * would otherwise silently share one cache slot and overwrite each other's resume position.
      */
-    fun cachedKey(mediaStoreId: Long): String? = prefs.getString(keyCacheName(mediaStoreId), null)
+    fun cachedKey(uri: String): String? = prefs.getString(keyCacheName(uri), null)
 
-    fun rememberKey(mediaStoreId: Long, contentKey: String) {
-        prefs.edit().putString(keyCacheName(mediaStoreId), contentKey).apply()
+    fun rememberKey(uri: String, contentKey: String) {
+        prefs.edit().putString(keyCacheName(uri), contentKey).apply()
     }
 
     private fun posKey(key: String) = "pos:$key"
-    private fun keyCacheName(id: Long) = "key:$id"
+    private fun keyCacheName(uri: String) = "key:$uri"
 
     companion object {
         private const val PREFS = "lumen.resume"
