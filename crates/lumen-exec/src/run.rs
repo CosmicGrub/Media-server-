@@ -105,7 +105,9 @@ mod tests {
     use super::*;
     use crate::job::AudioAdaptation;
 
-    /// Guards every test below that writes an executable fake-`ffmpeg` script and then runs it.
+    /// Guards every test below that spawns a subprocess -- not only the ones that write an
+    /// executable fake-`ffmpeg` script first, but also the one that just forks a real
+    /// `ffmpeg`/`ffprobe` already on `PATH`.
     ///
     /// `cargo test`'s default runner puts each `#[test]` function on its own OS thread and runs
     /// several at once, and this file has more than one of them writing a script file to disk and
@@ -114,11 +116,19 @@ mod tests {
     /// ("Text file busy"): Linux refuses to `exec` a file while any write file descriptor referencing
     /// it is still open anywhere in the process, and `Command::spawn`'s underlying `fork` inherits the
     /// whole process's file-descriptor table, not just the calling thread's -- so one thread's
-    /// still-open write handle on its own script can make another thread's unrelated `exec` fail.
-    /// Holding this lock for the full write-script-then-run-it span of each test below removes that
-    /// overlap outright. It deliberately does **not** retry a spawn that still races: a retry would
-    /// hide a real regression in this ordering behind a silent, occasionally-slow pass instead of
-    /// failing loudly, and it touches no production code -- `execute` itself is never retried.
+    /// still-open write handle on its own script can make another, entirely unrelated thread's `exec`
+    /// fail, even one forking a different file (a real `ffmpeg` binary, say) that was never written
+    /// by anyone. That means a lock held only by the script-writing tests is not enough on its own: a
+    /// real-`ffmpeg`-spawning test's own `fork`, landing at the wrong moment, is just as capable of
+    /// tripping another test's exec as a second script-writer would be -- the sibling crate
+    /// `lumen-segment` reproducibly observed exactly that (`ExecutableFileBusy`, roughly one run in
+    /// three) before every subprocess-spawning test there was made to hold its own version of this
+    /// same lock; this crate's own real-ffmpeg test had the identical gap. Holding this lock for the
+    /// full write-(script-)then-run-it span of each test below, whether or not that span includes
+    /// writing a script, removes the overlap outright. It deliberately does **not** retry a spawn
+    /// that still races: a retry would hide a real regression in this ordering behind a silent,
+    /// occasionally-slow pass instead of failing loudly, and it touches no production code --
+    /// `execute` itself is never retried.
     #[cfg(unix)]
     static SCRIPT_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -283,6 +293,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_real_ffmpeg_build_remuxes_a_real_source_and_the_output_verifies_both_ways() {
+        // Held for the whole test, like every other subprocess-spawning test in this file (see
+        // `SCRIPT_WRITE`'s own doc comment): a real `fork()` racing another thread's still-open write
+        // handle on an unrelated file -- not just two scripts racing each other -- can itself trip the
+        // kernel's "text file busy" check, so every test that forks a child here shares the one lock.
+        let _guard = SCRIPT_WRITE.lock().unwrap_or_else(|e| e.into_inner());
         if !std::process::Command::new("ffmpeg")
             .arg("-version")
             .stdout(std::process::Stdio::null())
