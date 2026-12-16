@@ -164,6 +164,13 @@ class MainActivity : ComponentActivity() {
                         setSystemBarsHidden(display.viewMode.hidesSystemBars)
                     }
 
+                    // Which player this screen shows. A plain boolean rather than pulling in
+                    // Navigation-Compose for one additional destination — this app has stayed with
+                    // ViewModel-held state and a `when` for its whole life, and a second screen is
+                    // not the reason to change that. Declared before the ACTION_VIEW effect below,
+                    // which needs to be able to switch it back to the local player.
+                    var showRemote by rememberSaveable { mutableStateOf(false) }
+
                     // Honor a file handed over via ACTION_VIEW (the manifest's video/audio
                     // intent-filter). Waits for the controller rather than playing immediately —
                     // connecting to the playback service is asynchronous, and `vm.play()` would
@@ -174,13 +181,12 @@ class MainActivity : ComponentActivity() {
                         vm.player.filterNotNull().first()
                         vm.play(externalMediaItem(pendingUri))
                         pendingViewUri.value = null
+                        // Starting external playback while the remote-control screen was showing
+                        // must bring the local player (and the picture/controls it renders) back
+                        // into view -- otherwise the requested file plays audibly behind a screen
+                        // that still only shows RemoteScreen.
+                        showRemote = false
                     }
-
-                    // Which player this screen shows. A plain boolean rather than pulling in
-                    // Navigation-Compose for one additional destination — this app has stayed with
-                    // ViewModel-held state and a `when` for its whole life, and a second screen is
-                    // not the reason to change that.
-                    var showRemote by rememberSaveable { mutableStateOf(false) }
 
                     Scaffold(Modifier.fillMaxSize()) { insets ->
                         // The video itself goes edge to edge — letterboxing a film to avoid a
