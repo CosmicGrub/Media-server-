@@ -36,28 +36,34 @@ has a `library_version: u64` field on `PlaybackState`
 ([`protocol.rs`](../crates/lumen-play/src/remote/protocol.rs)) — its own doc comment says a client
 uses it "to cheaply decide whether its cached listing is stale."
 
-**Update: the manual-trigger half of this is done, a real filesystem watcher on top of it is now also
-done, and the persisted/incremental half below is still not.** `ClientMessage::Rescan` re-walks
+**Update: the manual-trigger half of this is done, a real filesystem watcher on top of it is done, and
+the persisted/incremental half below is now done too.** `ClientMessage::Rescan` re-walks
 `library_root` on request, replaces the in-memory `Scan`, and bumps a real
 `ServerContext::library_version` that every subsequent `PlaybackState` push carries — the exact
 "periodic re-diff on `serve` startup plus the manual command is a legitimate MVP" shape this section's
 own CLI note below already pre-approved. On top of that manual trigger, `server.rs`'s
-`spawn_library_watcher` now runs a background thread (`notify`, recursive, the platform-recommended
+`spawn_library_watcher` runs a background thread (`notify`, recursive, the platform-recommended
 backend) that calls the same rescan path automatically whenever the library actually changes on disk,
 debounced so a burst of raw filesystem events (a multi-file copy, or one file's own
 create+write+close sequence) collapses into a single rescan rather than one per event. Both triggers
 share one function — `rescan_library` — so there is exactly one definition of what a rescan does,
 manual or automatic. A watcher that fails to start (permission denied, an exhausted inotify watch
 limit, an unsupported filesystem) logs a warning and leaves automatic refresh absent for that session;
-the manual command still works either way, and `lumen serve` itself never fails to start over it. What
-is **still not** built: no `lumen-index` wiring into `serve` (still only reachable via the separate
-`lumen reindex`/`lumen verify` subcommands), no persisted on-disk index, and no diff against a
-previous run — every rescan, manual or watcher-triggered, re-probes everything and bumps the version
-whether anything actually changed or not; catching genuinely nothing-changed and skipping the bump (or
-skipping re-probing files whose `(path, size, mtime)` didn't move) is exactly the incremental piece the
-design below still describes and this still does not attempt. The rest of this section (the real
-design below) is the larger engine that would close that, and remains what it always was: designed,
-not built.
+the manual command still works either way, and `lumen serve` itself never fails to start over it.
+
+**`lumen serve <path> --index <db-path>` is now exactly that opt-in flag.** `remote::server::run`
+takes the same `--index` path `lumen reindex`/`lumen verify` already use, and `scan_library`/
+`scan_library_indexed` give both the first scan a `lumen serve` process ever does and every
+`rescan_library` call after it (manual or watcher-triggered) the real incremental behaviour this
+section always described: `lumen_index::Index::reindex` diffs `(path, size, mtime)` against the
+persisted index and calls `classify_and_probe` only for a path it has decided is new or changed,
+never for one it already knows is unchanged — a library that hasn't changed since the last pass
+costs a stat-only walk, not a full re-probe. An in-memory `scan_cache` keyed by path (not persisted;
+the persisted `lumen_index::Index` is what survives a process restart) is what lets the rest of
+`lumen serve` keep reading a full `Scan`, not just `lumen-index`'s own narrower change-detection
+fields. Falls back to the unchanged, stateless `scan::scan()` on any lock, load, or reconcile
+failure — never a stale or incomplete `Scan`, only ever slower on that one pass than it otherwise
+would have been.
 
 One real bug the watcher's own live end-to-end test caught, worth naming because the reasoning below
 in this section's original CLI note got it wrong: "a rescan itself doesn't write to the watched
@@ -74,9 +80,24 @@ asserts `library_version` does not keep climbing on its own.
 
 Separately: `lumen-meta` (provider fragments, artwork selection, field merge with provenance) and
 `lumen-subs` (subtitle acquisition ladder, sync correction) are both fully built, independently
-tested crates — 38 and 62 tests respectively — that `lumen-play/Cargo.toml` **does not depend on**.
-They exist; nothing calls them. A library index is the natural place to wire them in, because
-enrichment is exactly the kind of work you do once per file and cache, not per request.
+tested crates — 38 and 62 tests respectively.
+
+**Update: `lumen-meta`'s merge is now reachable from a real index record, but nothing yet calls it.**
+`lumen_index::IndexRecord::bundle()` turns one record's `ProbeResult` (title, year) into a
+`lumen_meta::MetadataFragment` and runs it through `merge_fragments` — the one line in `lumen-index`
+that actually calls into `lumen-meta` — and every `IndexRecord` `reindex::classify_and_probe`
+produces, whether via the standalone `lumen reindex` or via `lumen serve --index`'s own
+`scan_library_indexed`, now carries the data `.bundle()` needs. But `.bundle()` itself is not called
+anywhere outside `lumen-index`'s own test for it: with only one fragment source ever supplied
+(filename-derived; no real provider from `docs/14` is wired in yet), calling it today would return
+exactly the same title/year a `ScannedFile`'s own `.label()` already shows, so wiring it into
+`lumen serve`'s library listing right now would be plumbing with no observable effect, not a real
+feature — and claiming otherwise would be exactly the kind of unearned claim this doc exists to
+avoid. The real remaining gap is a provider worth merging against the filename fragment at all;
+`lumen-subs` remains fully unwired for a different reason — the real `SubtitleTrack`/
+`SubtitleRequest`/`has_in_video_captions` signal `lumen_subs::plan_acquisition` needs (embedded
+track language, detected audio-track language) does not exist anywhere in this pipeline yet, and
+fabricating it would itself be a Rule 3 violation.
 
 ### Design
 
@@ -155,13 +176,18 @@ honestly below rather than left for the code to contradict silently:
   constant `scan.rs`'s `same_bytes` uses for duplicate confirmation, as the Design section below
   originally described — two different functions with two different chunk sizes, not one reused
   pattern between them.
-- **Rate limiting: a per-invocation byte budget, not a live playback signal.** `lumen serve` has no
-  "something is currently playing" state a background pass could consult yet — that integration does
-  not exist, so tying a limiter to it would have been claiming a thing that isn't real. `lumen verify`
-  runs as its own standalone, budget-bounded invocation instead (`--budget`, default 8 GiB), meant to
-  be scheduled the same way `Install-LumenServeTask.ps1` already keeps `serve` alive. Backing off
-  specifically because a movie is playing is the honest phase-2 gap this leaves open, same shape as
-  Engine A's missing live filesystem watcher.
+- **Rate limiting: a per-invocation byte budget, plus a live playback signal.** `lumen verify` runs as
+  its own standalone, budget-bounded invocation (`--budget`, default 8 GiB), meant to be scheduled the
+  same way `Install-LumenServeTask.ps1` already keeps `serve` alive — that part was always the primary
+  limit. **Update: backing off specifically because something is playing is no longer the gap this
+  left open.** `lumen serve --index <db>`'s driver thread touches a `.playing` sidecar next to the
+  index roughly every 400ms while mpv reports real, unpaused playback; `verify::run` checks that
+  marker's recency *before* even locking or loading the index, and returns a distinct "deferred this
+  pass" result rather than a `VerifyReport` that happened to find nothing due. Deferring can't go on
+  forever just because playback does, either: a `.deferred-since` sidecar tracks how long one
+  continuous streak of deferrals has run — across however many separate `lumen verify` invocations it
+  spans, since each is its own process — and past one hour a real pass is forced through regardless,
+  the fairness property the Test strategy below names explicitly.
 - **Selection is tier-and-risk-prioritised, not flat oldest-first**, per explicit direction mid-build:
   an unresolved mismatch is always reselected first (regardless of the reverify interval, until a
   later pass confirms it or `reindex` sees the file legitimately change); then anything never
