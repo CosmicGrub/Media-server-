@@ -2458,3 +2458,146 @@ fn connect_with_retry(port: u16, timeout: Duration) -> TcpStream {
         }
     }
 }
+
+/// `docs/15` §B's rate-limiting signal, proved end to end against the real driver thread: `lumen
+/// serve --index <db>` must actually touch `<db>.playing` while real mpv reports something playing,
+/// and stop touching it once mpv has nothing left to play. `verify.rs`'s own unit tests already
+/// cover the consuming side (a fresh marker defers a pass, a stale one does not) against a
+/// hand-written marker file; this is the producing side, which only a real `drive_mpv` loop can
+/// prove.
+#[test]
+fn drive_mpv_touches_the_playing_marker_while_real_mpv_is_actually_playing() {
+    if !mpv_on_path() {
+        eprintln!("skipping: mpv is not on PATH in this environment");
+        return;
+    }
+
+    let dir = TempDir::new("playing-marker");
+    let file = encode_probe_file(&dir.0);
+    let config_dir = dir.0.join("config");
+    let db = dir.0.join(".lumen-index");
+    // Matches `remote::server::playing_marker_path`'s and `verify::playing_marker_path`'s own
+    // `<db>.playing` convention exactly -- `Path::with_extension` would be the wrong tool here since
+    // `db`'s own filename (`.lumen-index`) already starts with a dot.
+    let marker = {
+        let mut p = db.as_os_str().to_os_string();
+        p.push(".playing");
+        PathBuf::from(p)
+    };
+
+    let port = 17000 + (std::process::id() % 4000) as u16 + 500;
+    let bin = env!("CARGO_BIN_EXE_lumen");
+    let mut server = KillOnDrop(
+        std::process::Command::new(bin)
+            .args([
+                "serve",
+                dir.0.to_str().unwrap(),
+                "--port",
+                &port.to_string(),
+                "--bind",
+                "127.0.0.1",
+                "--index",
+                db.to_str().unwrap(),
+                "--",
+                "--vo=null",
+                "--ao=null",
+                "--force-window=no",
+            ])
+            .env("XDG_CONFIG_HOME", &config_dir)
+            .env("APPDATA", &config_dir)
+            .env("HOME", &config_dir)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("lumen must be runnable"),
+    );
+
+    if let Some(stderr) = server.stderr.take() {
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                eprintln!("[lumen serve stderr] {line}");
+            }
+        });
+    }
+
+    let stdout = server.stdout.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines();
+    let mut code = None;
+    let mut fingerprint = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        let Some(Ok(line)) = lines.next() else { break };
+        println!("[lumen serve stdout] {line}");
+        if let Some(rest) = line.strip_prefix("pairing code: ") {
+            code = Some(rest.split_whitespace().next().unwrap().to_string());
+        }
+        if let Some(rest) = line.strip_prefix("tls fingerprint: ") {
+            fingerprint = Some(rest.split("  ").next().unwrap().to_string());
+        }
+        if code.is_some() && fingerprint.is_some() {
+            break;
+        }
+    }
+    let code = code.expect("the server must print a pairing code on startup");
+    let fingerprint = fingerprint.expect("the server must print a TLS fingerprint on startup");
+    std::thread::spawn(move || {
+        for line in lines.map_while(Result::ok) {
+            println!("[lumen serve stdout] {line}");
+        }
+    });
+
+    rustls::crypto::ring::default_provider().install_default().ok();
+    let mut tls = connect_tls(port, &fingerprint, Duration::from_secs(10));
+    tls.write_all(request("1", &format!("\"type\":\"pair\",\"code\":\"{code}\"")).as_bytes())
+        .unwrap();
+    assert_eq!(read_reply(&mut tls).ty().as_deref(), Some("paired"));
+
+    assert!(
+        !marker.exists(),
+        "the marker must not exist before anything has ever played -- an idle server has nothing \
+         playing to report"
+    );
+
+    let escaped = file.to_str().unwrap().replace('\\', "\\\\").replace('"', "\\\"");
+    tls.write_all(request("2", &format!("\"type\":\"play\",\"path\":\"{escaped}\"")).as_bytes())
+        .unwrap();
+    assert_eq!(read_reply(&mut tls).bool("ok"), Some(true), "play must be accepted");
+
+    // The marker should appear, and keep getting touched, for as long as the 3-second probe file is
+    // genuinely still playing -- polled rather than slept for a fixed guess, matching every other
+    // real-mpv-timing assertion in this file.
+    let mut saw_fresh_marker = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if let Ok(meta) = std::fs::metadata(&marker)
+            && let Ok(modified) = meta.modified()
+            && modified.elapsed().is_ok_and(|age| age < Duration::from_secs(2))
+        {
+            saw_fresh_marker = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        saw_fresh_marker,
+        "drive_mpv must touch the playing marker while mpv is really playing"
+    );
+
+    // Once the 3-second probe file finishes, `--keep-open=yes` parks mpv paused on the last frame --
+    // `now_playing.paused` goes true, so nothing should touch the marker again, and it must go stale
+    // (not be deleted; see its own doc comment for why recency, not existence, is the signal) within
+    // `verify::PLAYING_MARKER_FRESH_FOR`'s window of its last real touch.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut went_stale = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(meta) = std::fs::metadata(&marker)
+            && let Ok(modified) = meta.modified()
+            && modified.elapsed().is_ok_and(|age| age >= Duration::from_secs(6))
+        {
+            went_stale = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(went_stale, "the marker must stop being touched once mpv has nothing left to play");
+}

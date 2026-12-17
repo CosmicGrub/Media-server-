@@ -7,6 +7,7 @@
 //! says a path actually needs it.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use lumen_index::{Index, ProbeResult, ReindexReport, load, save};
 
@@ -29,7 +30,13 @@ pub fn default_index_path(root: &Path) -> PathBuf {
 /// `.lock` file, held for the whole load-reindex-save cycle, closes that window: a second process
 /// blocks here until the first's lock is dropped, by which point the first's save has already landed
 /// and the second's own `load` picks it up instead of racing it.
-fn lock_index(db: &Path) -> Result<std::fs::File, String> {
+///
+/// `pub(crate)` rather than private: `remote::server`'s own index-backed rescan path (`docs/15` §A,
+/// the half of this engine that runs inside `lumen serve` rather than only via the standalone `lumen
+/// reindex`/`lumen verify` subcommands) needs the exact same cross-process exclusion around its own
+/// load-reindex-save cycle, and a second near-identical lock function would be exactly the kind of
+/// fork `CONTRIBUTING.md`'s Rule 1 warns against.
+pub(crate) fn lock_index(db: &Path) -> Result<std::fs::File, String> {
     let mut lock_path = db.as_os_str().to_os_string();
     lock_path.push(".lock");
     let lock_path = PathBuf::from(lock_path);
@@ -41,6 +48,41 @@ fn lock_index(db: &Path) -> Result<std::fs::File, String> {
         .map_err(|e| format!("locking {}: {e}", lock_path.display()))?;
     fs4::FileExt::lock(&file).map_err(|e| format!("locking {}: {e}", lock_path.display()))?;
     Ok(file)
+}
+
+/// Like [`lock_index`], but never blocks longer than `deadline` -- `lock_index`'s own plain,
+/// unbounded `flock` wait is the right call for a one-shot `lumen reindex`/`lumen verify`
+/// invocation with nobody else waiting on it, but `remote::server`'s indexed rescan runs on a
+/// thread a connected client's `Rescan` command or the background filesystem watcher is itself
+/// blocked on. Without a bound, an external `lumen reindex`/`lumen verify` holding this same lock
+/// for the whole of its own load-{reindex,verify}-save cycle (not instantaneous against a real
+/// library under the default multi-gigabyte verify budget) would stall that caller indefinitely,
+/// with no error and no feedback, even though nothing about mpv or playback is actually wrong.
+/// `None` on a timeout (or any other failure opening the lock file) -- the caller's own fallback is
+/// the same "never a hard error, only ever slower" full scan a lock/load failure already takes.
+pub(crate) fn try_lock_index_within(db: &Path, deadline: Duration) -> Option<std::fs::File> {
+    let mut lock_path = db.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let lock_path = PathBuf::from(lock_path);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match fs4::FileExt::try_lock(&file) {
+            Ok(()) => return Some(file),
+            Err(fs4::TryLockError::WouldBlock) => {
+                if start.elapsed() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// Run one incremental reindex pass against `db`: load the persisted index (or start empty),
@@ -56,7 +98,7 @@ pub fn run(root: &Path, db: &Path) -> Result<(Index, ReindexReport), String> {
     let observed = scan::candidate_paths(std::slice::from_ref(&root.to_path_buf()));
 
     let report = index
-        .reindex(&observed, |path, _fingerprint| probe_one(path))
+        .reindex(&observed, |path, _fingerprint| classify_and_probe(path).map(|(_, p)| p))
         .map_err(|e| e.to_string())?;
 
     save(db, &index).map_err(|e| format!("writing {}: {e}", db.display()))?;
@@ -64,23 +106,45 @@ pub fn run(root: &Path, db: &Path) -> Result<(Index, ReindexReport), String> {
 }
 
 /// The probe closure proper: real content-sniffed classification via `scan::classify`, called only
-/// for a path `Index::reindex` has already decided is new or changed.
+/// for a path `Index::reindex` has already decided is new or changed. Returns the full
+/// [`scan::ScannedFile`] alongside the thin [`ProbeResult`] `lumen-index` actually persists, so a
+/// caller that also needs the richer classification this pass already paid for -- `remote::server`'s
+/// own index-backed rescan, which has to reconstruct a complete `Scan` for the rest of `lumen serve`
+/// to keep serving from, not just `lumen-index`'s own narrower change-detection fields -- does not
+/// have to re-classify the same file a second time to get it.
 ///
 /// `identify: true` is not optional here the way it is for a plain `lumen scan` -- a persisted index
 /// with no content sketch could never recognise a move, which is half the reason to persist one at
 /// all. `None` means the path could not even be `stat`ed a second time between the caller's walk and
 /// here (a genuine race, not a judgement about the file); every other outcome, however messy, is
 /// reported through `ProbeResult` and stays indexed rather than being silently dropped.
-fn probe_one(path: &Path) -> Option<ProbeResult> {
+///
+/// `path` is a directory, not a file, exactly when it is the synthesized "one candidate per disc
+/// structure" path `scan::candidate_paths` emits for a `BDMV`/`VIDEO_TS` folder -- `scan::classify`
+/// assumes a real byte stream to sniff, so that case is detected first via
+/// `scan::disc_structure_marker` and built the same way `scan::scan`'s own `walk` already does,
+/// rather than trying to open a directory as if it were a file.
+pub(crate) fn classify_and_probe(path: &Path) -> Option<(scan::ScannedFile, ProbeResult)> {
+    if let Some(marker) = scan::disc_structure_marker(path) {
+        let f = scan::disc_structure(path, &marker);
+        let probe = ProbeResult {
+            title: f.parsed.title.clone(),
+            year: f.parsed.year,
+            sketch: f.identity,
+            needs_review: None,
+        };
+        return Some((f, probe));
+    }
     let size = std::fs::metadata(path).ok()?.len();
     let f = scan::classify(path, size, true);
     let notes = f.notes();
-    Some(ProbeResult {
-        title: f.parsed.title,
+    let probe = ProbeResult {
+        title: f.parsed.title.clone(),
         year: f.parsed.year,
         sketch: f.identity,
         needs_review: (!notes.is_empty()).then(|| notes.join("; ")),
-    })
+    };
+    Some((f, probe))
 }
 
 /// A short, human-readable line for the CLI -- not the only way to consume a [`ReindexReport`], but
@@ -229,6 +293,35 @@ mod tests {
     }
 
     #[test]
+    fn a_disc_structure_reindexes_as_one_item_not_a_pile_of_fragments() {
+        // The sibling of `scan.rs`'s own `a_video_ts_folder_is_one_item_not_a_pile_of_vobs`, for the
+        // candidate-path walk `run`/`classify_and_probe` share with `remote::server`'s indexed
+        // rescan: a DVD rip must reindex as the same single `DiscStructure` record `scan::scan`'s
+        // own walker produces, not one bogus, garbage-titled record per `.vob`/`.ifo` fragment.
+        let d = TempDir::new("disc");
+        d.file("Interstellar (2014)/VIDEO_TS/VTS_01_1.VOB", &[0u8; 1_000_000]);
+        d.file("Interstellar (2014)/VIDEO_TS/VTS_01_2.VOB", &[0u8; 1_000_000]);
+        d.file("Interstellar (2014)/VIDEO_TS/VIDEO_TS.IFO", &[0u8; 1_000]);
+        let db = d.0.join(".lumen-index");
+
+        let (index, report) = run(&d.0, &db).unwrap();
+
+        assert_eq!(report.new, 1, "one disc-structure item, not one per fragment file");
+        assert_eq!(index.len(), 1);
+        let disc_path = d.0.join("Interstellar (2014)");
+        assert!(
+            index.get(&disc_path).is_some(),
+            "{:?}",
+            index.iter().map(|r| &r.path).collect::<Vec<_>>()
+        );
+
+        // A second, unchanged pass must keep seeing it as one unchanged record, not re-fragment it.
+        let (index, second) = run(&d.0, &db).unwrap();
+        assert_eq!(second.unchanged, 1);
+        assert_eq!(index.len(), 1);
+    }
+
+    #[test]
     fn two_overlapping_reindex_cycles_lose_neither_discovery() {
         // Reproduces the finding's own race: two "processes" load the same on-disk snapshot, each
         // discovers a different newly-added file, and -- without the lock -- whichever saves second
@@ -245,7 +338,11 @@ mod tests {
         // Baseline, already indexed and persisted before either process starts -- matches the
         // finding's own repro's starting state ("baseline saved: 1 live record(s)").
         let mut baseline = Index::default();
-        baseline.reindex(std::slice::from_ref(&existing), |path, _| probe_one(path)).unwrap();
+        baseline
+            .reindex(std::slice::from_ref(&existing), |path, _| {
+                classify_and_probe(path).map(|(_, p)| p)
+            })
+            .unwrap();
         save(&db, &baseline).unwrap();
 
         let (lock_acquired_tx, lock_acquired_rx) = std::sync::mpsc::channel::<()>();
@@ -263,7 +360,9 @@ mod tests {
 
             let mut index = load(&db_a).unwrap();
             index
-                .reindex(&[existing_a.clone(), movie_a_a.clone()], |path, _| probe_one(path))
+                .reindex(&[existing_a.clone(), movie_a_a.clone()], |path, _| {
+                    classify_and_probe(path).map(|(_, p)| p)
+                })
                 .unwrap();
             save(&db_a, &index).unwrap();
 
@@ -290,7 +389,7 @@ mod tests {
         let mut index_b = load(&db).unwrap();
         index_b
             .reindex(&[existing.clone(), movie_a.clone(), movie_b.clone()], |path, _| {
-                probe_one(path)
+                classify_and_probe(path).map(|(_, p)| p)
             })
             .unwrap();
         save(&db, &index_b).unwrap();

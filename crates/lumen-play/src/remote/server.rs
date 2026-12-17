@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::ipc::{self, Mpv};
+use crate::reindex;
 use crate::remote::pairing::{self, AttemptLimiter, PairResult, PendingCode, TokenStore};
 use crate::remote::protocol::{
     ClientMessage, HealthReport, LibraryEntry, NowPlaying, PlaybackState, ReplyBody, ServerMessage,
@@ -66,6 +67,11 @@ const MAX_PENDING_LINE_BYTES: usize = 16 * 1024;
 
 /// How often the driver thread re-reads mpv's own properties to build the next `PlaybackState`.
 const MPV_POLL_INTERVAL: Duration = Duration::from_millis(400);
+
+/// How long [`scan_library_indexed`] waits for the index's cross-process lock before giving up and
+/// falling back to a full scan for this one pass -- see `reindex::try_lock_index_within`'s own doc
+/// comment for why this one caller cannot use `reindex::lock_index`'s plain, unbounded wait.
+const INDEX_LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// The per-property deadline `read_state` gives each of its own polls, deliberately far short of
 /// `ipc::Mpv::command`'s own five-second default. `drive_mpv` is single-threaded: this poll and
@@ -297,6 +303,23 @@ struct ServerContext {
     /// one at a time instead of racing: the second one to start always walks and applies strictly
     /// after the first has fully finished, never the other way around.
     rescan_lock: Mutex<()>,
+    /// `lumen serve --index <path>`'s persisted library index, when the operator opted in --
+    /// `docs/15` §A. `None` keeps today's behaviour exactly: every rescan re-walks and re-classifies
+    /// the whole library from zero via a bare `scan::scan()`. `Some` is the path `rescan_library`
+    /// hands to `lumen_index::Index::reindex` (through `crate::reindex`'s own lock/classify helpers,
+    /// reused rather than duplicated) so a rescan re-classifies only what a cheap
+    /// `(path, size, mtime)` check says has actually changed since the index was last saved.
+    index_db: Option<PathBuf>,
+    /// The full `ScannedFile` this process last computed for each currently-observed path, held only
+    /// in memory and rebuilt from zero at every `lumen serve` startup -- the same one-time full-walk
+    /// cost `scan::scan()` already paid before this field existed, not a new one. `lumen_index::Index`
+    /// itself persists only the thin fields `lumen_index::ProbeResult` carries (title, year, content
+    /// sketch) across a restart; it deliberately does not know about this crate's own richer
+    /// `ScannedFile` shape (container, confidence, extension-mismatch, kind...), so this cache is
+    /// what lets an index-backed rescan still serve everything `http.rs`/`dlna.rs`/search already
+    /// rely on for a file the index says is unchanged, without re-reading its bytes to get it again.
+    /// Always empty and unused when `index_db` is `None`.
+    scan_cache: Mutex<HashMap<PathBuf, ScannedFile>>,
 }
 
 /// Run the server. Blocks until the process is killed — this is meant to run in the foreground of a
@@ -306,6 +329,7 @@ pub fn run(
     bind: &str,
     port: u16,
     extra_mpv_args: &[String],
+    index_db: Option<PathBuf>,
     log: impl Fn(&str) + Send + Sync + 'static,
 ) -> Result<(), String> {
     // `Arc`-wrapped so `drive_mpv`'s own thread below can log its own timing independently, without
@@ -332,11 +356,20 @@ pub fn run(
     // mismatch does not fail the request outright -- it just makes `http.rs`'s container lookup
     // find nothing, so every response falls back to a bare `application/octet-stream` regardless
     // of the file's real container.
-    let scan = scan::scan(std::slice::from_ref(&library_root), &ScanOptions::default());
+    //
+    // `scan_cache` is created here, ahead of `ctx` below, purely so this first scan and every later
+    // `rescan_library` call share the exact same cache rather than this one starting cold a second
+    // time -- see `ServerContext::scan_cache`'s own doc comment for what it holds and why.
+    let scan_cache: Mutex<HashMap<PathBuf, ScannedFile>> = Mutex::new(HashMap::new());
+    let scan = scan_library(&library_root, index_db.as_deref(), &scan_cache);
     log(&format!(
-        "library: {} playable files under {}",
+        "library: {} playable files under {}{}",
         scan.playable().count(),
-        library_path.display()
+        library_path.display(),
+        index_db
+            .as_deref()
+            .map(|db| format!(" (incremental index: {})", db.display()))
+            .unwrap_or_default()
     ));
 
     let ipc_path = ipc::default_ipc_path("serve");
@@ -412,6 +445,11 @@ pub fn run(
     let driver_ipc_path = ipc_path.clone();
     let driver_extra_mpv_args = extra_mpv_args.to_vec();
     let driver_shutting_down = Arc::clone(&shutting_down);
+    // `None` when `--index` was not given -- `lumen verify` has no agreed index path to derive a
+    // marker location from in that case either, so there is nothing for `drive_mpv` to touch, and
+    // no writer thread worth spawning for it.
+    let driver_playing_marker_tx =
+        index_db.as_deref().map(|db| spawn_marker_writer(playing_marker_path(db)));
     std::thread::spawn(move || {
         let respawn = MpvRespawnConfig {
             ipc_path: &driver_ipc_path,
@@ -419,7 +457,15 @@ pub fn run(
             child: &driver_mpv_child,
             shutting_down: &driver_shutting_down,
         };
-        drive_mpv(mpv, rx, &driver_shared, &driver_library_version, &*driver_log, &respawn)
+        drive_mpv(
+            mpv,
+            rx,
+            &driver_shared,
+            &driver_library_version,
+            &*driver_log,
+            &respawn,
+            driver_playing_marker_tx.as_ref(),
+        )
     });
 
     let token_path = TokenStore::default_path();
@@ -492,6 +538,8 @@ pub fn run(
         dash_active_readers: Mutex::new(HashMap::new()),
         library_version,
         rescan_lock: Mutex::new(()),
+        index_db: index_db.clone(),
+        scan_cache,
     });
 
     // `docs/15` §A's automatic-rescan phase-2 item, on top of the manual `ClientMessage::Rescan`
@@ -580,6 +628,7 @@ fn drive_mpv(
     library_version: &AtomicU64,
     log: &(dyn Fn(&str) + Send + Sync),
     respawn: &MpvRespawnConfig<'_>,
+    playing_marker_tx: Option<&mpsc::SyncSender<()>>,
 ) {
     log("driver: command loop starting");
     let mut last_poll = std::time::Instant::now() - MPV_POLL_INTERVAL;
@@ -644,7 +693,16 @@ fn drive_mpv(
             if elapsed > Duration::from_millis(50) {
                 log(&format!("driver: read_state took {elapsed:?} (expected well under 50ms)"));
             }
+            // Read before `publish` moves `state` away: `docs/15` §B's rate-limiting signal for
+            // `lumen verify`. The actual disk write happens on `spawn_marker_writer`'s own thread,
+            // never here -- this is only ever a non-blocking `try_send`, so a slow or hung
+            // filesystem under the marker can delay how soon it goes fresh again, but can never
+            // stall this loop's command-draining or state-polling on the way to finding that out.
+            let is_playing = state.now_playing.as_ref().is_some_and(|n| !n.paused);
             shared.publish(state);
+            if is_playing && let Some(tx) = playing_marker_tx {
+                let _ = tx.try_send(());
+            }
             last_poll = std::time::Instant::now();
         }
         // A short blocking wait on mpv's own event socket doubles as the loop's tick rate, so this
@@ -1078,6 +1136,152 @@ fn library_entry_matches_query(title: &str, path: &str, query: &str) -> bool {
     title.to_ascii_lowercase().contains(&needle) || path.to_ascii_lowercase().contains(&needle)
 }
 
+/// Build a fresh `Scan` of `root` -- `scan::scan`'s own full walk-and-classify when `index_db` is
+/// `None`, or the incremental, `lumen-index`-backed path (`docs/15` §A) when it is `Some`.
+///
+/// Used identically for the very first scan a `lumen serve` process ever does and for every rescan
+/// after it: an empty `lumen_index::Index` (nothing persisted yet, or a fresh `cache`) already makes
+/// every observed path read as new to `Index::reindex`, so "this is the first scan" needs no special
+/// case of its own -- it is just a rescan against nothing.
+fn scan_library(
+    root: &Path,
+    index_db: Option<&Path>,
+    cache: &Mutex<HashMap<PathBuf, ScannedFile>>,
+) -> Scan {
+    match index_db {
+        None => scan::scan(std::slice::from_ref(&root.to_path_buf()), &ScanOptions::default()),
+        Some(db) => scan_library_indexed(root, db, cache),
+    }
+}
+
+/// The incremental half of [`scan_library`]. Falls back to a plain `scan::scan()` -- never a hard
+/// error, and never a stale or incomplete `Scan` -- if the index can't be locked, loaded, or
+/// reconciled for any reason: an operator who opted into `--index` for a speed-up must never have
+/// that opt-in be the reason `lumen serve`'s library goes missing or wrong, only ever slower on this
+/// one pass than it otherwise would have been.
+///
+/// **Known, pre-existing limitation that matters more here than it used to**: the "unchanged"
+/// fast-path this inherits from `lumen_index::Index::reindex` compares only `(size, mtime_ns)`, on
+/// every platform, not `device_id`/`inode` too (`lumen-identity`'s own classify does the same). A
+/// same-second rename-over that preserves both size and mtime would read as unchanged and keep
+/// serving the stale classification. Not introduced by this function -- the standalone `lumen
+/// reindex`/`lumen verify` already carried the same risk -- but this is what puts the consequence
+/// directly in front of a connected, playing client instead of only in an offline report a human
+/// reads later.
+fn scan_library_indexed(
+    root: &Path,
+    db: &Path,
+    cache: &Mutex<HashMap<PathBuf, ScannedFile>>,
+) -> Scan {
+    let fallback =
+        || scan::scan(std::slice::from_ref(&root.to_path_buf()), &ScanOptions::default());
+
+    // Bounded, not `reindex::lock_index`'s own plain blocking wait: this runs on a thread a
+    // connected client's `Rescan` command or the background filesystem watcher is itself blocked
+    // on, and an external `lumen reindex`/`lumen verify` holding the same lock for its own
+    // load-verify-save cycle must never be able to stall it indefinitely -- see
+    // `try_lock_index_within`'s own doc comment.
+    let Some(_lock) = reindex::try_lock_index_within(db, INDEX_LOCK_WAIT) else {
+        return fallback();
+    };
+    // A real `Err` here is a genuine I/O fault (a read error, or corruption severe enough to not
+    // even be valid UTF-8) -- `load` already treats a missing, empty, or garbage-header file as
+    // `Ok(Index::default())`, so there is no "start fresh" case hiding inside `Err` to default past.
+    // Treating it as one anyway would mean this function's own reindex-then-save at the end
+    // silently overwrites a corrupted-but-still-recoverable-looking index file with a from-scratch
+    // rebuild, discarding every record's `last_verified`/`mismatch_pending` history with no log
+    // line -- exactly the "stale or incomplete" outcome this function's own doc comment promises
+    // never to produce, just moved from the `Scan` to the persisted index underneath it.
+    let Ok(mut index) = lumen_index::load(db) else {
+        return fallback();
+    };
+    let observed = scan::candidate_paths(std::slice::from_ref(&root.to_path_buf()));
+
+    let mut cache_guard = cache.lock().unwrap();
+    // Called by `Index::reindex` only for a path it has already decided is new or changed -- an
+    // unchanged path keeps whatever this same cache already holds for it from the last pass,
+    // without `classify_and_probe` ever running for it again.
+    let reindexed = index.reindex(&observed, |path, _fingerprint| {
+        let (scanned, probe) = reindex::classify_and_probe(path)?;
+        cache_guard.insert(path.to_path_buf(), scanned);
+        Some(probe)
+    });
+    if reindexed.is_err() {
+        drop(cache_guard);
+        return fallback();
+    }
+
+    // A path the index just reported "unchanged" for never ran the callback above -- that is the
+    // whole point for a *warm* cache, which already holds a real `ScannedFile` for it from an
+    // earlier pass in this same process. But a *cold* cache (this process just started, even though
+    // `db` already knows about the path from an earlier process's run) has no entry for it either,
+    // and would otherwise silently lose the file from this `Scan` -- not stale data, missing data.
+    // Classifying it once here, exactly as if it had been new, is what the cold-start case actually
+    // costs: the same one-time full-walk price `scan::scan()` already paid before this existed, now
+    // paid per-file on whichever pass first needs it rather than all at once up front, and never
+    // paid again for a path once this process's own cache holds it.
+    for path in &observed {
+        if !cache_guard.contains_key(path)
+            && let Some((scanned, _)) = reindex::classify_and_probe(path)
+        {
+            cache_guard.insert(path.clone(), scanned);
+        }
+    }
+
+    // Drop anything the walk no longer observes (deleted, or moved to a path `Index::reindex` has
+    // already re-keyed under its own entry) -- `lumen_index::Index` itself keeps a tombstoned record
+    // for exactly this case, but this cache has no use for data about a path `lumen serve` would
+    // never serve again.
+    let observed_set: std::collections::HashSet<&Path> =
+        observed.iter().map(PathBuf::as_path).collect();
+    cache_guard.retain(|p, _| observed_set.contains(p.as_path()));
+    let mut files: Vec<ScannedFile> = cache_guard.values().cloned().collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    drop(cache_guard);
+
+    // Best-effort: losing this one pass's save just means the next pass re-probes a little more
+    // than it strictly needed to, never wrong or missing data -- the same posture `fallback` above
+    // takes for a lock/load failure, applied to the save at the other end of the cycle.
+    let _ = lumen_index::save(db, &index);
+
+    Scan { files, unreadable: Vec::new(), skipped_samples: 0, truncated: false }
+}
+
+/// Where [`drive_mpv`] records "something is actively playing right now", for `lumen verify` to
+/// check before competing with `lumen serve` for the same disk -- `docs/15` §B's "the honest
+/// phase-2 item this leaves open". A sidecar next to the index, the same naming convention
+/// `reindex::lock_index`'s own `.lock` file already uses, so the two processes agree on its location
+/// without either needing a flag naming it directly: anything that already knows the index path
+/// knows the marker's too.
+fn playing_marker_path(db: &Path) -> PathBuf {
+    let mut p = db.as_os_str().to_os_string();
+    p.push(".playing");
+    PathBuf::from(p)
+}
+
+/// A dedicated thread for the one piece of disk I/O [`drive_mpv`]'s own poll loop must never be
+/// blocked by: touching `marker`. `drive_mpv` owns the only mpv IPC connection and drains every
+/// paired client's queued command on the same loop iteration that would otherwise do this write --
+/// `std::fs::write` has no timeout of its own, so doing it right there would let a slow or hung
+/// filesystem (a degraded network mount under the library, since the marker sits right next to the
+/// `--index` db) stall every connected client's Play/Pause/Seek for however long that write takes,
+/// for a reason that has nothing to do with mpv's own responsiveness.
+///
+/// The returned sender is a signal, not a queue: `drive_mpv` only ever `try_send`s into it, never
+/// blocks on it, and a full channel (this thread is already mid-write) just means this tick's touch
+/// is skipped -- another signal is already coming as soon as the current write finishes, so the
+/// marker still catches up to "fresh" within at most one write's duration, never silently stops
+/// being touched at all.
+fn spawn_marker_writer(marker: PathBuf) -> mpsc::SyncSender<()> {
+    let (tx, rx) = mpsc::sync_channel::<()>(1);
+    std::thread::spawn(move || {
+        while rx.recv().is_ok() {
+            let _ = std::fs::write(&marker, b"");
+        }
+    });
+    tx
+}
+
 /// Re-walk `ctx.library_root`, replace the in-memory `Scan` every `Library`/`Play` request reads
 /// from, and bump `ctx.library_version` -- but only when the fresh walk actually found something
 /// different. Both [`ClientMessage::Rescan`]'s dispatch arm above and the background filesystem
@@ -1102,7 +1306,7 @@ fn library_entry_matches_query(title: &str, path: &str, query: &str) -> bool {
 /// has already replaced `library`, so it can never clobber fresher data with a stale snapshot.
 fn rescan_library(ctx: &ServerContext) -> (u64, u64) {
     let _serialize = ctx.rescan_lock.lock().unwrap();
-    let fresh = scan::scan(std::slice::from_ref(&ctx.library_root), &ScanOptions::default());
+    let fresh = scan_library(&ctx.library_root, ctx.index_db.as_deref(), &ctx.scan_cache);
     let file_count = fresh.playable().count() as u64;
     let mut library = ctx.library.lock().unwrap();
     let changed = *library != fresh;
@@ -1233,6 +1437,7 @@ fn random_bytes_16() -> [u8; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lumen_model::Container;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir =
@@ -1344,5 +1549,252 @@ mod tests {
         let missing_err = contain_within_library(&root, missing.to_str().unwrap()).unwrap_err();
         let outside_err = contain_within_library(&root, outsider.to_str().unwrap()).unwrap_err();
         assert_eq!(missing_err, outside_err);
+    }
+
+    fn mkv_bytes() -> Vec<u8> {
+        let mut v = vec![0x1A, 0x45, 0xDF, 0xA3]; // EBML magic -- sniffs as Matroska.
+        v.extend(std::iter::repeat_n(0u8, 64));
+        v
+    }
+
+    fn mp4_bytes() -> Vec<u8> {
+        // `ftyp` at offset 4 -- sniffs as Mp4, a different `Container` than `mkv_bytes` above, and
+        // deliberately padded to the exact same length so a test can prove a fingerprint match on
+        // `(size, mtime)` alone without the size itself giving the swap away.
+        let mut v = vec![0, 0, 0, 0x14];
+        v.extend(b"ftyp");
+        v.extend(b"isom");
+        v.extend(std::iter::repeat_n(0u8, 56));
+        v
+    }
+
+    #[test]
+    fn an_indexed_rescan_never_reclassifies_a_file_whose_fingerprint_has_not_moved() {
+        // Proves the actual point of `scan_library_indexed`: a second pass over a path the index
+        // still sees as `(size, mtime)`-unchanged must not call `classify_and_probe` again at all --
+        // not just "happens to agree with the first pass's result". Swapping the real bytes under
+        // an unchanged fingerprint (same size, mtime pinned back to what it was) is what makes that
+        // observable: if the second pass actually re-read the file, it would see the swapped bytes
+        // and report a different container than the first pass did.
+        let root = temp_dir("indexed-skip");
+        let path = root.join("Movie.mkv");
+        std::fs::write(&path, mkv_bytes()).unwrap();
+        let recorded_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let db = root.join(".lumen-index");
+        let cache: Mutex<HashMap<PathBuf, ScannedFile>> = Mutex::new(HashMap::new());
+
+        let first = scan_library_indexed(&root, &db, &cache);
+        assert_eq!(first.files.len(), 1);
+        assert_eq!(first.files[0].container, Some(Container::Matroska));
+
+        // Same size (both helpers above are padded to agree), bytes now sniff as a different
+        // container entirely, mtime pinned back to its recorded value -- `fs_fingerprint` (and
+        // therefore `Index::reindex`'s own change detection) must see this path as unchanged.
+        let swapped = mp4_bytes();
+        assert_eq!(
+            swapped.len(),
+            mkv_bytes().len(),
+            "the swap must not change the fingerprinted size"
+        );
+        std::fs::write(&path, &swapped).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(recorded_mtime)
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            recorded_mtime,
+            "the test's own mtime pin must actually have taken effect before asserting on it"
+        );
+
+        let second = scan_library_indexed(&root, &db, &cache);
+        assert_eq!(second.files.len(), 1);
+        assert_eq!(
+            second.files[0].container,
+            Some(Container::Matroska),
+            "an unchanged fingerprint must keep the first pass's cached classification, not \
+             silently pick up the swapped bytes underneath it"
+        );
+    }
+
+    #[test]
+    fn an_indexed_rescan_does_classify_a_genuinely_new_file_alongside_an_unchanged_one() {
+        // The companion case to the test above: `scan_library_indexed` must not become so eager to
+        // reuse the cache that it stops noticing a real addition sitting right next to an unchanged
+        // file in the very same pass.
+        let root = temp_dir("indexed-mixed");
+        let existing = root.join("Existing.mkv");
+        std::fs::write(&existing, mkv_bytes()).unwrap();
+        let db = root.join(".lumen-index");
+        let cache: Mutex<HashMap<PathBuf, ScannedFile>> = Mutex::new(HashMap::new());
+
+        scan_library_indexed(&root, &db, &cache);
+
+        let fresh = root.join("Fresh.mkv");
+        std::fs::write(&fresh, mkv_bytes()).unwrap();
+        let second = scan_library_indexed(&root, &db, &cache);
+
+        let mut names: Vec<_> =
+            second.files.iter().filter_map(|f| f.path.file_name()).map(|n| n.to_owned()).collect();
+        names.sort();
+        assert_eq!(names, vec![std::ffi::OsString::from("Existing.mkv"), "Fresh.mkv".into()]);
+    }
+
+    #[test]
+    fn an_indexed_rescan_drops_a_cache_entry_for_a_file_that_is_gone() {
+        let root = temp_dir("indexed-tombstone");
+        let path = root.join("Temporary.mkv");
+        std::fs::write(&path, mkv_bytes()).unwrap();
+        let db = root.join(".lumen-index");
+        let cache: Mutex<HashMap<PathBuf, ScannedFile>> = Mutex::new(HashMap::new());
+
+        let first = scan_library_indexed(&root, &db, &cache);
+        assert_eq!(first.files.len(), 1);
+
+        std::fs::remove_file(&path).unwrap();
+        let second = scan_library_indexed(&root, &db, &cache);
+        assert!(
+            second.files.is_empty(),
+            "a deleted file must not linger in the served library just because the index keeps a \
+             tombstone for it internally"
+        );
+        assert!(
+            cache.lock().unwrap().is_empty(),
+            "the in-memory cache must drop it too, not just the returned Scan"
+        );
+    }
+
+    #[test]
+    fn an_indexed_rescan_persists_identity_across_a_simulated_process_restart() {
+        // The cross-restart half of this engine: the in-memory `scan_cache` is deliberately not
+        // persisted (see its own doc comment), but `lumen_index::Index` is -- a fresh, empty cache
+        // standing in for a brand-new `lumen serve` process must still recognise an untouched file
+        // as already-indexed via the persisted index, not treat it as new again.
+        let root = temp_dir("indexed-restart");
+        let path = root.join("Movie.mkv");
+        std::fs::write(&path, mkv_bytes()).unwrap();
+        let db = root.join(".lumen-index");
+
+        let first_process_cache: Mutex<HashMap<PathBuf, ScannedFile>> = Mutex::new(HashMap::new());
+        scan_library_indexed(&root, &db, &first_process_cache);
+
+        // A fresh cache, nothing carried over in memory -- simulates a new `lumen serve` process
+        // that only ever sees `db` on disk, never the first process's own `scan_cache`.
+        let second_process_cache: Mutex<HashMap<PathBuf, ScannedFile>> = Mutex::new(HashMap::new());
+        let index = lumen_index::load(&db).unwrap();
+        assert_eq!(index.len(), 1, "the persisted index must survive the simulated restart");
+
+        let rescanned = scan_library_indexed(&root, &db, &second_process_cache);
+        assert_eq!(rescanned.files.len(), 1);
+        assert_eq!(rescanned.files[0].container, Some(Container::Matroska));
+    }
+
+    #[test]
+    fn scan_library_falls_back_to_the_bare_scan_when_no_index_is_configured() {
+        let root = temp_dir("no-index");
+        std::fs::write(root.join("Movie.mkv"), mkv_bytes()).unwrap();
+        let cache: Mutex<HashMap<PathBuf, ScannedFile>> = Mutex::new(HashMap::new());
+
+        let scan = scan_library(&root, None, &cache);
+        assert_eq!(scan.files.len(), 1);
+        assert!(
+            cache.lock().unwrap().is_empty(),
+            "the index-backed cache must stay untouched when the feature is not opted into"
+        );
+    }
+
+    #[test]
+    fn the_playing_marker_path_is_a_sidecar_next_to_the_index() {
+        let db = PathBuf::from("/library/.lumen-index");
+        assert_eq!(playing_marker_path(&db), PathBuf::from("/library/.lumen-index.playing"));
+    }
+
+    #[test]
+    fn an_indexed_rescan_still_recognises_a_disc_structure_as_one_item_not_a_pile_of_fragments() {
+        // The sibling of `scan.rs`'s own `a_video_ts_folder_is_one_item_not_a_pile_of_vobs`: a DVD
+        // rip must come out of the `--index`-backed path as the same single `DiscStructure` item
+        // the non-indexed `scan::scan` path produces, never as one bogus, garbage-titled entry per
+        // `.vob`/`.ifo` fragment inside `VIDEO_TS`.
+        let root = temp_dir("indexed-disc");
+        let disc_dir = root.join("Interstellar (2014)").join("VIDEO_TS");
+        std::fs::create_dir_all(&disc_dir).unwrap();
+        std::fs::write(disc_dir.join("VTS_01_1.VOB"), [0u8; 1_000_000]).unwrap();
+        std::fs::write(disc_dir.join("VTS_01_2.VOB"), [0u8; 1_000_000]).unwrap();
+        std::fs::write(disc_dir.join("VIDEO_TS.IFO"), [0u8; 1_000]).unwrap();
+        let db = root.join(".lumen-index");
+        let cache: Mutex<HashMap<PathBuf, ScannedFile>> = Mutex::new(HashMap::new());
+
+        let scan = scan_library_indexed(&root, &db, &cache);
+
+        assert_eq!(
+            scan.files.len(),
+            1,
+            "{:?}",
+            scan.files.iter().map(|f| &f.path).collect::<Vec<_>>()
+        );
+        assert!(scan.files[0].path.ends_with("Interstellar (2014)"), "{:?}", scan.files[0].path);
+        assert_eq!(scan.files[0].container, Some(Container::DiscStructure));
+
+        // A second, warm pass must keep seeing exactly the same one item -- not re-fragment it once
+        // the disc structure's own fingerprint is already known.
+        let second = scan_library_indexed(&root, &db, &cache);
+        assert_eq!(second.files.len(), 1);
+        assert_eq!(second.files[0].container, Some(Container::DiscStructure));
+    }
+
+    #[test]
+    fn scan_library_indexed_falls_back_rather_than_overwrite_a_corrupted_index_it_could_not_load() {
+        // A real `load` I/O error (not the missing/empty/garbage-header case `lumen_index::load`
+        // already treats as "start fresh") must never be read as "start a brand-new empty index" --
+        // that would reindex the whole library from scratch and then unconditionally overwrite the
+        // corrupted-but-possibly-recoverable file on disk, silently erasing every record's
+        // `last_verified`/`mismatch_pending` history.
+        let root = temp_dir("indexed-corrupt-load");
+        std::fs::write(root.join("Movie.mkv"), mkv_bytes()).unwrap();
+        let db = root.join(".lumen-index");
+        // Invalid UTF-8 -- `std::fs::read_to_string` (what `lumen_index::load` reads the file with)
+        // fails on this with a real `io::Error`, the same class of fault the review reproduced via a
+        // single flipped byte in an otherwise-real index file.
+        std::fs::write(&db, [0xFFu8, 0xFE, 0xFD]).unwrap();
+        let before = std::fs::read(&db).unwrap();
+        let cache: Mutex<HashMap<PathBuf, ScannedFile>> = Mutex::new(HashMap::new());
+
+        let scan = scan_library_indexed(&root, &db, &cache);
+
+        assert_eq!(
+            scan.files.len(),
+            1,
+            "a real load error must fall back to a full scan, not an empty/missing one"
+        );
+        let after = std::fs::read(&db).unwrap();
+        assert_eq!(
+            before, after,
+            "a real load error must never overwrite the file it could not even read"
+        );
+    }
+
+    #[test]
+    fn scan_library_indexed_falls_back_rather_than_hang_when_the_index_lock_is_held_elsewhere() {
+        // Reproduces the finding's own scenario: an external `lumen reindex`/`lumen verify`
+        // invocation holding the index's cross-process lock for its own load-verify-save cycle
+        // must never be able to stall a `Rescan` command or the filesystem watcher indefinitely.
+        let root = temp_dir("indexed-lock-contention");
+        std::fs::write(root.join("Movie.mkv"), mkv_bytes()).unwrap();
+        let db = root.join(".lumen-index");
+        let cache: Mutex<HashMap<PathBuf, ScannedFile>> = Mutex::new(HashMap::new());
+
+        // The same lock a real external process holds for the whole of its own cycle.
+        let _held = reindex::lock_index(&db).unwrap();
+
+        let started = std::time::Instant::now();
+        let scan = scan_library_indexed(&root, &db, &cache);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "must give up on the lock within a bounded wait, not hang indefinitely: took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(scan.files.len(), 1, "falls back to a full scan rather than an empty one");
     }
 }

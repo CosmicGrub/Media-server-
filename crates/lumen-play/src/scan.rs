@@ -256,7 +256,11 @@ fn read_head(path: &Path) -> std::io::Result<Vec<u8>> {
 /// Build the single [`ScannedFile`] representing a disc structure, from the folder it was found in
 /// (`title_dir`, whose name is what a real rip is conventionally named after) and the `BDMV`/
 /// `VIDEO_TS` marker directory itself (`disc_dir`, used only for its total size).
-fn disc_structure(title_dir: &Path, disc_dir: &Path) -> ScannedFile {
+///
+/// `pub(crate)` so `reindex.rs`'s candidate-path classification can build the identical one-item
+/// result for the synthesized "one candidate per disc structure" path `walk_candidates` emits,
+/// rather than a second, drifting copy of this logic.
+pub(crate) fn disc_structure(title_dir: &Path, disc_dir: &Path) -> ScannedFile {
     let name = title_dir.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     ScannedFile {
         path: title_dir.to_path_buf(),
@@ -581,6 +585,10 @@ pub(crate) fn candidate_paths(roots: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     out.sort();
+    // A title directory holding more than one disc-structure marker (e.g. both `BDMV` and
+    // `VIDEO_TS` side by side -- unusual, but not something `walk`'s own equivalent branch rules
+    // out either) would otherwise push the same parent path twice.
+    out.dedup();
     out
 }
 
@@ -588,6 +596,28 @@ fn is_candidate_extension(path: &Path) -> bool {
     let Some(ext) = lower_ext(path) else { return false };
     let ext = ext.as_str();
     VIDEO_EXTS.contains(&ext) || AUDIO_EXTS.contains(&ext) || SUBTITLE_EXTS.contains(&ext)
+}
+
+/// If `dir` is itself a disc-structure "title" directory -- i.e. it directly contains a `BDMV`/
+/// `VIDEO_TS` marker subdirectory -- returns that marker subdirectory's path.
+///
+/// `pub(crate)` so `reindex.rs`'s candidate classification can recognise the synthesized
+/// "one candidate per disc structure" path [`walk_candidates`] emits (the parent, not any of the
+/// fragment files inside) and build the same single [`ScannedFile`] `walk`'s own disc-structure
+/// branch already does, rather than trying to sniff the directory itself as if it were a file.
+pub(crate) fn disc_structure_marker(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if DISC_STRUCTURE_DIRS.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+            return Some(entry.path());
+        }
+    }
+    None
 }
 
 fn walk_candidates(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -602,6 +632,14 @@ fn walk_candidates(dir: &Path, out: &mut Vec<PathBuf>) {
         }
         if ft.is_dir() {
             if SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(&name)) || name.starts_with('.') {
+                continue;
+            }
+            // Mirrors `walk`'s own disc-structure branch exactly: the marker directory is never
+            // descended into file by file. The single candidate emitted is its parent (`dir`),
+            // which `disc_structure_marker` turns back into the identical one-item `ScannedFile`
+            // once `reindex.rs` decides this candidate is due for classification.
+            if DISC_STRUCTURE_DIRS.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+                out.push(dir.to_path_buf());
                 continue;
             }
             walk_candidates(&path, out);

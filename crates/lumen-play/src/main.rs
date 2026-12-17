@@ -345,6 +345,7 @@ fn serve(args: &[String]) -> Result<ExitCode, String> {
             || a == "--dlna-bind"
             || a == "--dlna-port"
             || a == "--dlna-name"
+            || a == "--index"
         {
             i += 2;
             continue;
@@ -356,7 +357,7 @@ fn serve(args: &[String]) -> Result<ExitCode, String> {
     }
     let root = root.ok_or(
         "usage: lumen serve <path> [--port <n>] [--bind <addr>] [--dlna] [--dlna-port <n>] \
-         [--dlna-bind <addr>] [--dlna-name <name>]",
+         [--dlna-bind <addr>] [--dlna-name <name>] [--index <db-path>]",
     )?;
 
     if !root.exists() {
@@ -368,6 +369,12 @@ fn serve(args: &[String]) -> Result<ExitCode, String> {
         .transpose()?
         .unwrap_or(7890);
     let bind = value(args, "--bind").unwrap_or_else(|| "0.0.0.0".to_string());
+    // `docs/15` §A: opt-in, so the existing stateless-rescan behaviour keeps working unchanged for
+    // anyone who does not want a database file sitting in their library. No default path -- unlike
+    // `lumen reindex`'s own `default_index_path`, which a user who runs that subcommand at all has
+    // already decided to opt into -- so a plain `lumen serve <path>` with no `--index` stays exactly
+    // as it always was.
+    let index_db: Option<PathBuf> = value(args, "--index").map(PathBuf::from);
 
     println!(
         "lumen serve — do not forward this port through your router; it is meant for your own LAN"
@@ -394,7 +401,9 @@ fn serve(args: &[String]) -> Result<ExitCode, String> {
         });
     }
 
-    remote::server::run(&root, &bind, port, &passthrough(args), |line| println!("{line}"))?;
+    remote::server::run(&root, &bind, port, &passthrough(args), index_db, |line| {
+        println!("{line}")
+    })?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -501,9 +510,20 @@ fn verify_cmd(args: &[String]) -> Result<ExitCode, String> {
         .transpose()?
         .unwrap_or(verify::DEFAULT_BUDGET_BYTES);
 
-    let (_, report) = verify::run(&db, reverify_days, budget_bytes)?;
-    println!("{}", verify::summarize(&report));
-    Ok(if report.found_a_problem() { ExitCode::from(1) } else { ExitCode::SUCCESS })
+    match verify::run(&db, reverify_days, budget_bytes)? {
+        Some((_, report)) => {
+            println!("{}", verify::summarize(&report));
+            Ok(if report.found_a_problem() { ExitCode::from(1) } else { ExitCode::SUCCESS })
+        }
+        // Not a problem of this pass's own making, and not an error: a `lumen serve --index <db>`
+        // sharing this same index reported something actively playing right now, so this pass
+        // deferred entirely rather than compete with it for the disk. The next scheduled invocation
+        // tries again.
+        None => {
+            println!("verify: deferred this pass -- something is playing on the paired server");
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }
 
 fn write_json(
