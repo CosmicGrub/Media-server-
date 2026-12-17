@@ -217,7 +217,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
 
-        val known = resume.cachedKey(item.id)
+        val known = resume.cachedKey(item.uri.toString())
         currentKey = known
         val startAt = known?.let { resume.positionFor(it, item.durationMs) }
 
@@ -250,9 +250,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private fun resolveKeyInBackground(item: MediaItem) {
         viewModelScope.launch {
             val key = ContentKey.of(getApplication(), item.uri, item.sizeBytes) ?: return@launch
-            resume.rememberKey(item.id, key)
+            resume.rememberKey(item.uri.toString(), key)
             // The user may have moved on while three megabytes were being read.
-            if (_state.value.nowPlaying?.id != item.id) return@launch
+            if (_state.value.nowPlaying?.uri != item.uri) return@launch
             currentKey = key
 
             val saved = resume.positionFor(key, item.durationMs) ?: return@launch

@@ -67,6 +67,17 @@ class RemoteClient {
     private val nextId = AtomicLong(1)
     private val pending = ConcurrentHashMap<String, CompletableDeferred<RemoteProtocol.ServerMessage>>()
 
+    /** Identifies which [connect] call a given [readLoop] belongs to. Bumped by every [close]
+     * (including the one [connect] starts with), *before* anything else it does, so even a
+     * [readLoop] already blocked in a read right now -- cancelling [readerJob] can't interrupt that,
+     * and `reader.readLine()` is a blocking call, not a suspending one -- is marked superseded before
+     * the socket closes under it. [readLoop] captures the value in force at the moment it is
+     * launched and checks it both before every write to shared state and once more after its read
+     * loop exits, so a reader coroutine that outlives its own connection (including one serving a
+     * line that was already sitting in `BufferedReader`'s internal buffer when the socket closed)
+     * can never present a superseded connection's data as the current one's. */
+    private val connectionGeneration = AtomicLong(0)
+
     private val _connection = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val connection: StateFlow<ConnectionState> = _connection.asStateFlow()
 
@@ -91,6 +102,9 @@ class RemoteClient {
      */
     suspend fun connect(host: String, port: Int, pinnedFingerprint: String?) {
         close()
+        // close() just above already bumped connectionGeneration, so reading it here (rather than
+        // incrementing again) ties this connect() to the generation close() just established.
+        val generation = connectionGeneration.get()
         _connection.value = ConnectionState.Connecting
         try {
             val s = withContext(Dispatchers.IO) {
@@ -106,7 +120,7 @@ class RemoteClient {
             socket = s
             writer = LineWriter(OutputStreamWriter(s.getOutputStream(), Charsets.UTF_8))
             _connection.value = ConnectionState.AwaitingPairing
-            readerJob = scope.launch { readLoop(s) }
+            readerJob = scope.launch { readLoop(s, generation) }
         } catch (e: java.io.IOException) {
             // Covers both a plain connection failure and a rejected/mismatched TLS handshake --
             // startHandshake() throws SSLHandshakeException, an IOException subclass, wrapping
@@ -116,12 +130,18 @@ class RemoteClient {
         }
     }
 
-    private suspend fun readLoop(s: Socket) {
+    private suspend fun readLoop(s: Socket, generation: Long) {
         val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
         try {
             while (true) {
                 val line = reader.readLine() ?: break // null means the peer closed the connection.
                 if (line.isBlank()) continue
+                // close() (directly, or as the first step of a later connect()) may have already
+                // moved on by the time this line is read -- e.g. it was already sitting in the
+                // BufferedReader's internal buffer when the socket was closed, which doesn't stop it
+                // being served afterwards. Once that has happened, this loop belongs to a superseded
+                // connection and must not write its data into state the UI reads as current.
+                if (connectionGeneration.get() != generation) return
                 when (val msg = RemoteProtocol.parseServerMessage(line)) {
                     is RemoteProtocol.ServerMessage.State -> _playback.value = msg.playback
                     is RemoteProtocol.ServerMessage.Paired -> pending.remove(msg.id)?.complete(msg)
@@ -134,6 +154,13 @@ class RemoteClient {
             // A read failing mid-loop is the same "connection is gone" event as a clean close from
             // the peer's side; both are handled identically below.
         }
+        // This loop only learns its socket died after the fact -- by the time we get here, [close]
+        // (called from this client's own [connect] or from outside) may already have moved on to a
+        // brand-new connection that reuses this same `pending`/`_connection` state. If [generation] no
+        // longer matches, that is exactly what happened: some other connection is now current, and
+        // this stale loop must not touch shared state on its way out, or it would clobber a perfectly
+        // healthy new connection with a false "connection closed".
+        if (connectionGeneration.get() != generation) return
         _connection.value = ConnectionState.Disconnected
         // Anyone still waiting on a reply that will now never arrive must be told so, rather than
         // hang forever — a caller awaiting `play()` when the socket drops deserves an answer.
@@ -242,8 +269,17 @@ class RemoteClient {
         }
 
     /** Tear down the socket and stop the reader loop. Safe to call more than once, and safe to call
-     * before ever connecting. */
+     * before ever connecting.
+     *
+     * Bumps [connectionGeneration] first, before anything else, so that even a [readLoop] still
+     * blocked in a read right now (cancelling [readerJob] can't interrupt that) is marked superseded
+     * before the socket closes under it -- see [connectionGeneration]'s doc. Also resets [_playback]
+     * back to a neutral value along with everything else: without this, a reconnect (or a connection
+     * to a different server entirely) would leave the previous connection's `now_playing`/
+     * `library_version` sitting in [playback] until this session's own first `state` push arrives,
+     * which can be rendered as if it belonged to the new connection. */
     fun close() {
+        connectionGeneration.incrementAndGet()
         readerJob?.cancel()
         readerJob = null
         runCatching { socket?.close() }
@@ -254,6 +290,7 @@ class RemoteClient {
         }
         pending.clear()
         _connection.value = ConnectionState.Disconnected
+        _playback.value = RemoteProtocol.PlaybackState(null, 0)
     }
 
     /** Releases this client permanently — unlike [close], the coroutine scope itself is torn down,

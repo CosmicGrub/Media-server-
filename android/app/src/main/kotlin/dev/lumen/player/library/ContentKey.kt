@@ -44,6 +44,14 @@ object ContentKey {
     }
 
     private fun compute(context: Context, uri: Uri, size: Long): String? {
+        // A size the caller could not determine (passed through as zero, since there is no "unknown"
+        // Long) must not be sampled as if it were a real zero-byte file: `offsets` below would come
+        // out empty, so no file bytes would ever be read, and every such call -- regardless of the
+        // file's real, unknown-to-the-caller content -- would land on the exact same digest (the
+        // sampled regions are empty either way, so only the size, identically zero, is ever hashed).
+        // Declining to answer is the honest response to "I don't know how big this is," the same
+        // posture `of`'s own doc comment already takes for a file that cannot be opened at all.
+        if (size <= 0) return null
         val digest = MessageDigest.getInstance("SHA-256")
         // Length first, so two files sharing their sampled regions but differing in size can never
         // collide — the common case for truncated copies and padded container rewrites.

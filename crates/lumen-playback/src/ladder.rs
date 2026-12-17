@@ -13,8 +13,8 @@
 
 use lumen_caps::{ClientCapabilities, TranscodePolicy};
 use lumen_model::{
-    AudioCodec, AudioStream, ChannelLayout, Container, HdrFormat, Integrity, MasteringDisplay,
-    MediaSource, SubtitleCodec, SubtitleStream, VideoCodec, VideoStream,
+    AudioCodec, AudioStream, ChannelLayout, ColorPrimaries, Container, HdrFormat, Integrity,
+    MasteringDisplay, MediaSource, SubtitleCodec, SubtitleStream, VideoCodec, VideoStream,
 };
 
 use crate::plan::{
@@ -123,11 +123,21 @@ pub fn plan(source: &MediaSource, selection: Selection, caps: &ClientCapabilitie
 /// prevent.
 fn enforce_policy(plan: PlaybackPlan, caps: &ClientCapabilities) -> PlaybackPlan {
     let policy = caps.policy;
-    let violates = match policy.transcode {
-        TranscodePolicy::Allowed => false,
-        TranscodePolicy::AudioOnly => !plan.video.is_copy(),
-        TranscodePolicy::None => !plan.is_direct() || plan.container != ContainerPlan::Original,
-    };
+    // `bit_perfect` is its own, independent constraint on the *audio* path -- "no resampling, no
+    // mixing, no volume scaling; exclusive device access" -- and must be checked whatever
+    // `policy.transcode` says. Only `None`/`Passthrough`/`ExclusiveBitPerfect` satisfy all of that;
+    // every other path decodes, resamples, downmixes, extracts a subset of the stream, or re-encodes.
+    let bit_perfect_violation = policy.bit_perfect
+        && !matches!(
+            plan.audio,
+            AudioPath::None | AudioPath::Passthrough | AudioPath::ExclusiveBitPerfect
+        );
+    let violates = bit_perfect_violation
+        || match policy.transcode {
+            TranscodePolicy::Allowed => false,
+            TranscodePolicy::AudioOnly => !plan.video.is_copy(),
+            TranscodePolicy::None => !plan.is_direct() || plan.container != ContainerPlan::Original,
+        };
     if !violates || plan.is_blocked() {
         return plan;
     }
@@ -311,6 +321,7 @@ fn decide_video(
         max_bitrate_bps: bitrate_ceiling(caps, source.bitrate_bps),
         tone_map_to_sdr: hdr.is_hdr() && !caps.display.handles_hdr(hdr),
         tone_map_rolloff: tone_map_rolloff_for(caps, hdr, v.color.mastering),
+        gamut_map: gamut_map_for(caps, primaries),
         deinterlace: v.field_order.is_interlaced(),
         burn_in_subtitles: false,
     })
@@ -332,6 +343,19 @@ fn tone_map_rolloff_for(
         caps.display.peak_luminance_nits,
         mastering.map(|m| m.max_luminance_nits),
     ))
+}
+
+/// Whether a forced transcode must also gamut-map the picture, and to what gamut -- `None` when the
+/// display's own gamut already covers `primaries` or the client can gamut map locally, so there is
+/// nothing for the transcoder to do. Populating this is what makes
+/// [`RejectReason::GamutUnsupportedByDisplay`]'s "the picture was gamut mapped" claim actually true
+/// for the case it is forced to a server-side transcode (`docs/13` §3.2).
+fn gamut_map_for(caps: &ClientCapabilities, primaries: ColorPrimaries) -> Option<ColorPrimaries> {
+    if caps.display.handles_gamut(primaries) || caps.can_tone_map {
+        None
+    } else {
+        Some(caps.display.gamut)
+    }
 }
 
 /// Prefer the most efficient codec the client can actually decode, so a forced transcode costs the
@@ -443,11 +467,22 @@ fn preferred_rate(caps: &ClientCapabilities, source_rate: u32) -> u32 {
     // Prefer a rate that is an integer relative of the source, so the resampler has the easiest job.
     let sink = &caps.audio_sink;
     let mut best = *sink.pcm_sample_rates.first().unwrap_or(&48_000);
+    let mut best_related = source_rate % best == 0 || best % source_rate == 0;
     for &r in &sink.pcm_sample_rates {
         let related = source_rate % r == 0 || r % source_rate == 0;
-        let better_related = related && (best % source_rate != 0 && source_rate % best != 0);
-        if better_related || (r > best && r <= source_rate) {
+        // Moving to a related rate from an unrelated one is always an improvement, regardless of
+        // magnitude -- an unrelated `best` never earned its spot. Otherwise (both related, or both
+        // unrelated) the tie-break is the higher rate at or below the source: once `best` is
+        // related, this must still compare against other related rates only, or a larger unrelated
+        // rate could displace it -- the exact regression this guard exists to prevent.
+        let improves = match (related, best_related) {
+            (true, false) => true,
+            (true, true) | (false, false) => r > best && r <= source_rate,
+            (false, true) => false,
+        };
+        if improves {
             best = r;
+            best_related = related;
         }
     }
     best
@@ -547,6 +582,7 @@ fn decide_container(
                     }),
                     tone_map_rolloff: video
                         .and_then(|x| tone_map_rolloff_for(caps, x.color.hdr, x.color.mastering)),
+                    gamut_map: video.and_then(|x| gamut_map_for(caps, x.color.primaries)),
                     deinterlace: video.is_some_and(|x| x.field_order.is_interlaced()),
                     burn_in_subtitles: false,
                 })
@@ -665,6 +701,10 @@ fn decide_subtitle(
                 max_bitrate_bps: bitrate_ceiling(caps, None),
                 tone_map_to_sdr: false,
                 tone_map_rolloff: None,
+                // This branch only runs when `decide_video` returned `Copy`, which only happens
+                // when the display already handles the stream's gamut or the client gamut maps
+                // locally -- so there is nothing for a server-side transcode to do here either.
+                gamut_map: None,
                 deinterlace: false,
                 burn_in_subtitles: true,
             }),
@@ -777,5 +817,31 @@ mod tests {
         let selection = Selection { video: Some(0), audio: None, subtitle: None };
         let outcome = plan(&source, selection, &ClientCapabilities::reference_native());
         assert_eq!(outcome.video, VideoPath::Copy);
+    }
+
+    #[test]
+    fn preferred_rate_never_drops_an_already_related_best_for_an_unrelated_rate() {
+        // A 176,400 Hz source has an exact 4:1 integer divisor (44,100 Hz) available; nothing later
+        // in the sink's own rate list -- all unrelated to 176,400 -- may displace it.
+        let mut caps = ClientCapabilities::reference_native();
+        caps.audio_sink.pcm_sample_rates = vec![44_100, 48_000, 96_000, 192_000];
+        assert_eq!(preferred_rate(&caps, 176_400), 44_100);
+    }
+
+    #[test]
+    fn preferred_rate_still_prefers_a_higher_related_rate_over_a_lower_one() {
+        // Once the running best is already related to the source, a *later, higher* related rate
+        // must still be able to replace it -- only an unrelated rate may never displace a related
+        // best. A 192 kHz source relates to 48 kHz (4:1) and 96 kHz (2:1) alike; the closer, higher
+        // one should win.
+        let mut caps = ClientCapabilities::reference_native();
+        caps.audio_sink.pcm_sample_rates = vec![44_100, 48_000, 96_000];
+        assert_eq!(preferred_rate(&caps, 192_000), 96_000);
+
+        // The same shape with the sink's real hd_avr rate list and a 384 kHz source: 48/96/192 kHz
+        // are all related (384 is a multiple of each), and the ladder must climb all the way to the
+        // highest, not stop at the first one it meets.
+        caps.audio_sink = lumen_caps::AudioSinkCaps::hd_avr("AVR");
+        assert_eq!(preferred_rate(&caps, 384_000), 192_000);
     }
 }

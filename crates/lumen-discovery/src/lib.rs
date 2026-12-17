@@ -33,12 +33,14 @@ mod message;
 pub use content_directory::{
     BrowseFlag, BrowseRequest, DidlObject, DidlResource, ObjectClass, SearchCriteria,
     SearchRequest, build_browse_response, build_cd_search_response, build_didl_lite,
+    build_get_search_capabilities_response, build_get_sort_capabilities_response,
     build_get_system_update_id_response, build_soap_fault, parse_browse_request,
     parse_search_request,
 };
 pub use descriptor::{
     DeviceIdentity, build_device_description, build_get_current_connection_ids_response,
-    build_get_protocol_info_response, connection_manager_scpd, content_directory_scpd,
+    build_get_current_connection_info_response, build_get_protocol_info_response,
+    connection_manager_scpd, content_directory_scpd,
 };
 pub use message::{
     Announcement, MSearchRequest, build_notify_alive, build_notify_byebye, build_search_response,
