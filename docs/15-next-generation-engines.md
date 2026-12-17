@@ -233,16 +233,23 @@ property, not just a functional one).
 both `run()` (records after every `play`/`test` session) and `doctor()` (prints the running summary).
 Two design calls changed between this pitch and the real build:
 
-- **Scope narrowed to hardware video decode; audio passthrough left out entirely, not stubbed.**
-  Investigating the IPC path this pitch assumed found that `session.rs` never passes `--audio-spdif`
-  to mpv in the first place — mpv decodes every bitstream audio format (TrueHD, DTS-HD MA) to PCM
-  regardless of what the AVR could do, so comparing `audio-out-params` against a passthrough
-  prediction would make every single file "miss" for a reason that has nothing to do with the
-  fidelity model's honesty. That would be evidence about a missing feature, not about the model —
-  worth building once passthrough is actually requested, not before. The hardware-decode half ships
-  because it checks something the codebase already does for real: `session.rs` already queries
-  `hwdec-current` for every session, `fidelity::assess` already predicts a decode path for the same
-  file on the same struct — the gap really was just the missing comparison, exactly as pitched.
+- **Scope narrowed to hardware video decode at the time this was first shipped; audio passthrough
+  calibration has since landed too, and this section was out of date about it.** Investigating the
+  IPC path this pitch assumed originally found that `session.rs` never passed `--audio-spdif` to
+  mpv at all — mpv decoded every bitstream audio format (TrueHD, DTS-HD MA) to PCM regardless of
+  what the AVR could do, so comparing `audio-out-params` against a passthrough prediction would have
+  made every single file "miss" for a reason that had nothing to do with the fidelity model's
+  honesty. That would have been evidence about a missing feature, not about the model. The
+  hardware-decode half shipped first because it checked something the codebase already did for
+  real: `session.rs` already queries `hwdec-current` for every session, `fidelity::assess` already
+  predicts a decode path for the same file on the same struct — the gap really was just the missing
+  comparison, exactly as pitched. Passthrough itself is no longer a missing feature:
+  `PlayOptions::audio_passthrough` (`--audio-passthrough`) now has `session.rs` pass
+  `--audio-spdif=ac3,dts,dts-hd,eac3,truehd` to mpv, and `calibration.rs`'s
+  `predicted_audio_passthrough`/`observed_audio_out_format` close the same comparison for audio that
+  this engine already did for video — gated on `audio_spdif_requested` so a session that never asked
+  for passthrough makes no claim either way, surfaced in `lumen doctor`'s summary alongside the
+  video-decode one.
 - **Storage is hand-rolled JSON Lines via this crate's existing `json` module, not a new
   serialization dependency.** Same reasoning as Engine A and B's dependency-avoidance calls — `lumen`
   already parses and emits this shape of JSON for `--json` reports, so a fourth crate for one small
