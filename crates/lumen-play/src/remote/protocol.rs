@@ -223,9 +223,10 @@ pub struct HealthReport {
     /// `None` for a certificate persisted before expiry was tracked at all — see `tls::ServerCert`.
     pub tls_cert_expires_in_secs: Option<i64>,
     /// Unix seconds of the library index's (`docs/15` §A) last successful save. `None` when this
-    /// library has never been reindexed — `lumen serve` itself never writes this file, only `lumen
-    /// reindex`/`lumen verify` do, so a server that has only ever been scanned in memory reports this
-    /// honestly as unknown rather than claiming freshness it cannot back up.
+    /// library has never been reindexed — whether by `lumen reindex`/`lumen verify`, or by `lumen
+    /// serve --index <db>` itself (its own rescans save back to the same file once that flag is
+    /// given) — so a server that has only ever been scanned in memory, without `--index`, reports
+    /// this honestly as unknown rather than claiming freshness it cannot back up.
     pub library_last_indexed_unix_secs: Option<u64>,
     /// Free bytes on the volume holding the served library. `None` if the platform call itself
     /// failed — reported as unknown rather than a fabricated number.

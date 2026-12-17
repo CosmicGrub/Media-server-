@@ -605,16 +605,23 @@ fn is_candidate_extension(path: &Path) -> bool {
 /// "one candidate per disc structure" path [`walk_candidates`] emits (the parent, not any of the
 /// fragment files inside) and build the same single [`ScannedFile`] `walk`'s own disc-structure
 /// branch already does, rather than trying to sniff the directory itself as if it were a file.
+///
+/// **Known, narrow limitation**: `walk`'s own equivalent branch emits one full record *per* marker
+/// it finds, so a title directory holding both a `BDMV` and a `VIDEO_TS` at once (not how a real
+/// disc rip is ever organised) becomes two differently-sized records sharing one path there, but
+/// only one record here -- `lumen-index`'s `IndexRecord` is fundamentally one-per-path, so matching
+/// that exactly is not achievable without a deeper change to that model, for a case this unlikely
+/// to occur. Checked in [`DISC_STRUCTURE_DIRS`]'s own declared order (`BDMV` before `VIDEO_TS`)
+/// rather than `read_dir`'s platform-dependent iteration order, so which one wins is at least a
+/// fixed, reproducible choice rather than a race.
 pub(crate) fn disc_structure_marker(dir: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else { continue };
-        if !ft.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if DISC_STRUCTURE_DIRS.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
-            return Some(entry.path());
+    let entries: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().collect();
+    for marker in DISC_STRUCTURE_DIRS {
+        for entry in &entries {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() && entry.file_name().to_string_lossy().eq_ignore_ascii_case(marker) {
+                return Some(entry.path());
+            }
         }
     }
     None
@@ -934,6 +941,22 @@ mod tests {
         assert_eq!(disc.parsed.title, "Interstellar");
         assert_eq!(disc.parsed.year, Some(2014));
         assert_eq!(disc.size, 2_001_000, "sums every file under the disc structure");
+    }
+
+    #[test]
+    fn disc_structure_marker_picks_bdmv_over_video_ts_deterministically_when_both_are_present() {
+        // Both markers under one title directory is not how a real disc rip is ever organised, but
+        // `disc_structure_marker` must still pick the same one every time rather than whichever
+        // `read_dir` happens to yield first on a given platform -- see its own doc comment.
+        let d = TempDir::new("both-markers");
+        d.file("Weird Disc/BDMV/STREAM/00000.m2ts", &[0u8; 300_000]);
+        d.file("Weird Disc/VIDEO_TS/VTS_01_1.VOB", &[0u8; 200_000]);
+        let title_dir = d.0.join("Weird Disc");
+
+        for _ in 0..20 {
+            let marker = disc_structure_marker(&title_dir).expect("a marker must be found");
+            assert!(marker.ends_with("BDMV"), "{:?}", marker);
+        }
     }
 
     #[test]

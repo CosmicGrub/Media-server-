@@ -135,16 +135,15 @@ never abort a 20,000-file re-index. Per-file probe/match/enrich failures are rec
 working unchanged for anyone who doesn't want a database file sitting in their library.
 `lumen reindex <path>` for a manual trigger.
 
-**Update: the live filesystem watcher named below is no longer a future item — it exists, today, for
-the in-memory rescan this section's own Update note above describes.** `server.rs`'s
-`spawn_library_watcher` uses the `notify` crate exactly as originally proposed here (recursive,
-platform-recommended backend, debounced) to trigger `rescan_library` automatically. What it does *not*
-do is anything `--index <db-path>` above describes — it has no persisted index to diff against, no
-`(path, size, mtime)` skip-unchanged-files check, and nothing wired to `lumen-index`; it triggers
-exactly the same full in-memory re-walk the manual `rescan` command already performed, just
-automatically instead of only on request. A watcher that *also* drives the incremental, persisted
-engine below — reacting to a change by diffing and re-probing only what moved, rather than by
-re-walking and re-probing everything — is still designed, not built.
+**Update: the live filesystem watcher named below is no longer a future item, and it now drives the
+incremental, persisted engine too when `--index` is supplied.** `server.rs`'s `spawn_library_watcher`
+uses the `notify` crate exactly as originally proposed here (recursive, platform-recommended backend,
+debounced) to trigger `rescan_library` automatically. `rescan_library` calls the same `scan_library`
+the manual `rescan` command and the startup scan both go through — so a watcher-triggered rescan is
+indistinguishable from a manual one from this point on: with `--index <db-path>` configured, it is
+`scan_library_indexed`, diffing `(path, size, mtime)` against the persisted index and re-probing only
+what actually moved, with the result saved back to `lumen-index` on disk. Only when `--index` was
+never given does the watcher fall back to the same full in-memory re-walk it always did.
 
 **New wire messages**, once search is cheap because the index is real:
 `ClientMessage::Search { id, query }` → `ReplyBody::SearchResults(Vec<LibraryEntry>)`, matched
