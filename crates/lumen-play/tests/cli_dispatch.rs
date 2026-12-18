@@ -23,6 +23,10 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+// Only the one `#[cfg(unix)]` test below needs these -- gated the same way so a Windows build (where
+// that test does not exist at all) never sees them as unused, which `-D warnings` turns into a build
+// failure rather than a lint.
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 /// One self-deleting temp directory per test, isolating `TMPDIR`/`HOME` the same way
@@ -131,18 +135,25 @@ fn combined_output(out: &std::process::Output) -> String {
 /// `.id()`, `.kill()`, `.wait()`) keeps working unchanged -- `wait_with_output(self)` is the one
 /// exception, since it takes the `Child` by value and a type implementing `Drop` cannot have a field
 /// moved out of it; this test only ever needs `.wait()` (`&mut self`) instead.
+///
+/// `#[cfg(unix)]`, like the one test that uses it: on Windows this type would never be constructed at
+/// all, which `-D warnings` (`dead_code`) turns into a build failure, not just an unused lint.
+#[cfg(unix)]
 struct KillOnDrop(std::process::Child);
+#[cfg(unix)]
 impl std::ops::Deref for KillOnDrop {
     type Target = std::process::Child;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
+#[cfg(unix)]
 impl std::ops::DerefMut for KillOnDrop {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }
 }
+#[cfg(unix)]
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
         let _ = self.0.kill();
