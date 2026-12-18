@@ -337,6 +337,54 @@ fn spawn_mpv(args: &[String]) -> std::io::Result<Child> {
         .spawn()
 }
 
+/// Launch mpv with nothing queued: a real, idle window the viewer can drop a file onto, or open one
+/// from inside, the same "just open the program" experience VLC gives when started with no file.
+///
+/// Reuses `mpv_args` completely unmodified -- it already builds an idle, real-window, no-playlist
+/// command line for every other caller too, since the playlist is always sent over IPC rather than
+/// on the command line (see its own comment). The only difference from `run()` is that no
+/// `loadlist`/`loadfile` command ever follows: mpv's own `--idle=yes` keeps it open and waiting, and
+/// its own `--drag-and-drop` default (left untouched here, as everywhere else in this crate) is what
+/// actually plays a file dropped onto that window.
+pub fn run_idle(opts: &PlayOptions) -> Result<(), String> {
+    let ipc_path = ipc::default_ipc_path("idle");
+    let _ = std::fs::remove_file(&ipc_path);
+    let args = mpv_args(&ipc_path, opts);
+
+    if opts.dry_run {
+        println!("mpv \\\n  {}", args.join(" \\\n  "));
+        println!(
+            "\n(no playlist -- mpv opens idle, with a real window, ready for a file to be opened \
+             or dropped onto it)"
+        );
+        return Ok(());
+    }
+
+    let mut child = spawn_mpv(&args)
+        .map_err(|e| format!("cannot launch mpv: {e}\n\n{}", crate::mpvbin::install_hint()))?;
+
+    if let Err(e) = Mpv::connect(&ipc_path, Duration::from_secs(20)) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "mpv started but its IPC socket never appeared ({e}). The build may not support \
+             --input-ipc-server; check `mpv --version`."
+        ));
+    }
+
+    println!("mpv is open and idle -- drop a file onto its window to play it.");
+    let _ = child.wait();
+    // Matches `run()`'s own cleanup at the end of a session (`std::fs::remove_file(&ipc_path)` once
+    // mpv has quit): without this, every idle launch that ends normally -- which, unlike `run()`'s own
+    // playlist sessions, is every single one of them, since there is no file list to finish either --
+    // leaves a PID-named socket file behind in `$XDG_RUNTIME_DIR` (or the temp dir) for the rest of the
+    // login session. Harmless on its own (the name is PID-qualified, so nothing ever collides with a
+    // leftover), but there is no reason to leave it. Best-effort, and only on this success path, not
+    // the connect-failure one above -- `run()` itself leaves that one unswept too.
+    let _ = std::fs::remove_file(&ipc_path);
+    Ok(())
+}
+
 /// Run a playback session over the scanned files.
 pub fn run(
     scan: &Scan,

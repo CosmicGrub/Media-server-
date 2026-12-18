@@ -40,6 +40,13 @@ cp "$BIN" "$OUT/"
 cp "$ROOT/crates/lumen-play/README.md" "$OUT/README.md"
 chmod +x "$OUT/lumen"
 
+# The desktop icon, so "Open With" and dropping a file onto it (and the idle-launch bare
+# double-click) work the moment this bundle is extracted -- see `docs/15` §F.
+cp "$ROOT/crates/lumen-play/assets/lumen.desktop" "$OUT/"
+cp "$ROOT/crates/lumen-play/assets/lumen.png" "$OUT/"
+cp "$ROOT/scripts/linux/install-desktop-entry.sh" "$OUT/"
+chmod +x "$OUT/install-desktop-entry.sh"
+
 if [ "$WITH_MPV" = 1 ]; then
     say "== vendoring mpv =="
     command -v patchelf >/dev/null || { echo "ERROR: patchelf is required for --with-mpv" >&2; exit 1; }
@@ -53,6 +60,14 @@ lumen - media library player and test harness
 ./lumen scan  ~/Media
 ./lumen test  ~/Media --limit 5 --json report.json
 ./lumen play  ~/Media
+
+Just want to open it like a regular media player, no terminal?
+
+    ./install-desktop-entry.sh
+
+installs a Lumen icon into your application menu (per-user, no root needed). From there, double-
+click to open an idle player window, or open/drop a video or audio file with it to play instantly --
+remove it again with ./install-desktop-entry.sh --uninstall.
 
 If this bundle was built with --with-mpv, mpv is vendored beside the binary -- nothing to
 install. It still uses your system's own GPU driver, display server and audio, the same as

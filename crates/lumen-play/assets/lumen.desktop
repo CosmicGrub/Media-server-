@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Lumen
+Comment=Media library player and test harness
+Exec=lumen %f
+Icon=lumen
+Terminal=false
+Categories=AudioVideo;Player;
+MimeType=video/mp4;video/x-matroska;video/x-msvideo;video/quicktime;video/mpeg;video/webm;video/x-ms-asf;video/x-flv;video/ogg;video/MP2T;audio/mpeg;audio/mp4;audio/flac;audio/x-wav;audio/ogg;audio/x-ms-wma;audio/aac;

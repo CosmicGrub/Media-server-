@@ -30,7 +30,7 @@ mod scan;
 mod session;
 mod verify;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use scan::{ScanOptions, playlist_order};
@@ -41,6 +41,10 @@ lumen — media library player and test harness
 
   lumen doctor                        check mpv and this machine's decoding support
   lumen setup                         fetch mpv into this folder (Windows), or explain how
+  lumen                                open an idle player with nothing queued -- drop a file onto
+                                       its window, or pass one as an argument, to play it
+  lumen <file or folder>              same as `play <file or folder>` -- what double-clicking
+                                       lumen's icon or shortcut, or dropping a file onto it, invokes
   lumen scan  <paths...>              walk the library and report what is there
   lumen items <paths...>              the collection, grouped into films and seasons
   lumen play  <paths...>              play everything found
@@ -170,6 +174,34 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        // Nothing to dispatch on at all: open an idle player, the same thing double-clicking an
+        // icon or shortcut with no file attached gives you.
+        None => match run("play", &[]) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(2)
+            }
+        },
+        // Not a recognised subcommand, but a real file or folder: this is exactly what "Open With"
+        // and dropping a file onto a desktop icon or shortcut hand a program on both Linux and
+        // Windows -- the dropped/opened path as a bare argument, no subcommand keyword in sight.
+        //
+        // Every exact-keyword arm above is checked first and always wins, so a file or folder in the
+        // current directory that happens to be named exactly `play`, `scan`, `doctor`, etc. (no
+        // extension) can never be opened this way -- `lumen play` always runs the `play` subcommand,
+        // never "open the thing named play". Deliberate, not an oversight: real media files and
+        // directories almost always carry a name or extension that cannot collide with a reserved
+        // word, and reordering this so a same-named path could ever shadow a subcommand would make
+        // the far more common case -- typing an actual subcommand -- silently do the wrong thing
+        // instead, which is a worse surprise than the narrow gap it would close.
+        Some(other) if Path::new(other).exists() => match run("play", &args) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(2)
+            }
+        },
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -220,7 +252,25 @@ fn positional(args: &[String]) -> Vec<PathBuf> {
 fn run(cmd: &str, args: &[String]) -> Result<ExitCode, String> {
     let roots = positional(args);
     if roots.is_empty() {
-        return Err("give me at least one file or folder to scan".into());
+        if cmd != "play" {
+            return Err("give me at least one file or folder to scan".into());
+        }
+        // `lumen play` with nothing to play opens an idle window instead of erroring -- the same
+        // "just open the program" experience VLC gives with no file, ready for one to be opened or
+        // dropped onto it. Only the flags that matter before anything is loaded apply here: there is
+        // no playlist to shuffle and no per-file budget to spend.
+        let mut play = PlayOptions::new();
+        play.start_paused = flag(args, "--paused");
+        play.vo = value(args, "--vo");
+        play.fullscreen = !flag(args, "--windowed");
+        play.audio_passthrough = flag(args, "--audio-passthrough");
+        play.extra_args = passthrough(args);
+        play.dry_run = flag(args, "--dry-run");
+        if let Some(h) = value(args, "--hwdec") {
+            play.hwdec = h;
+        }
+        session::run_idle(&play)?;
+        return Ok(ExitCode::SUCCESS);
     }
 
     let opts = ScanOptions {

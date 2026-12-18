@@ -1,4 +1,4 @@
-# 15 — Four Engines That Close Real Gaps in the Shipped Code
+# 15 — Six Engines That Close Real Gaps in the Shipped Code
 
 This is not a restatement of [`09-roadmap.md`](09-roadmap.md)'s P2–P6. Those phases describe the
 original Tauri/axum/Wasm-plugin vision. What actually shipped, across the three device forks
@@ -8,7 +8,7 @@ newline-JSON-over-TLS protocol, and a Compose Android client. That codebase alre
 engines (detection & naming, the fidelity ladder, identity/subs/model, local playback, remote
 control, Android playback, Android fold/posture) — see the Engine Ledger audit for the full accounting.
 
-The four engines below are scoped against *that* real codebase — real crates, real structs, real
+The engines below are scoped against *that* real codebase — real crates, real structs, real
 gaps found by reading the actual source, not aspirational architecture. Each one is buildable without
 inventing new infrastructure: no new services, no accounts, no cloud dependency, nothing that
 contradicts "this should function offline primarily."
@@ -596,7 +596,163 @@ ends up with a corrupted or half-written file.
 
 ---
 
-## Why these five and not others
+## F. "Open It Like VLC" — a Bare File/Folder Argument, and an Idle Window With Nothing Queued
+
+**Shipped.** `main.rs`'s dispatch now accepts a bare existing file/folder path with no subcommand
+keyword, and both `lumen` with zero arguments and `lumen play` with zero positional paths open an
+idle mpv window instead of erroring.
+
+### The gap, precisely
+
+Before this, `lumen` required a subcommand
+(`doctor|setup|scan|items|play|test|serve|unpair|reindex|verify|...`) as its very first argument;
+anything else — including a bare file path, or no arguments
+at all — fell straight through to the usage banner and exit code 2 (confirmed by reading `main()`'s
+dispatch match before this change). That is also exactly the argv every "Open With" menu entry and
+every desktop icon/shortcut drop hands a program on Linux and Windows: the dropped/opened file's
+path, with no subcommand in front of it. So although mpv itself already opens a real, visible window
+during ordinary `lumen play`/`lumen serve` playback (`--force-window=yes`, never `--vo=null` unless
+asked for), and already has its own native, untouched `--drag-and-drop=auto` default active on that
+window (confirmed by `grep -rn "drag" crates/` finding nothing — this crate never touches that
+option), there was no way to *reach* that window in the first place other than typing a full `lumen
+play <path>` command — not what double-clicking an icon, or dragging a file onto one, ever produces.
+Separately, even the explicit `lumen play` command itself required at least one positional path
+(`run()`'s `roots.is_empty()` check unconditionally errored, `play` included), so there was no "just
+open the player, like VLC with nothing loaded" path at all.
+
+### What is now wired, and exactly how far it reaches
+
+Two small, independent changes to `main.rs`, and a new `session::run_idle`:
+
+- `main()`'s dispatch gained two new arms, reached only after every exact subcommand keyword has
+  already failed to match: `None` (no arguments at all) delegates to `run("play", &[])`, and
+  `Some(other) if Path::new(other).exists()` treats the whole argument vector as an implicit `play`
+  invocation. A first argument that is neither a known subcommand nor a real, existing path on disk
+  still falls through to the usage banner and exit code 2, exactly as before.
+- `run()`'s `roots.is_empty()` branch now only errors for `scan`/`items`/`test` (which have nothing
+  to scan or test without a path); for `play`, it instead builds a `PlayOptions` from the same flags
+  the full path already reads (`--paused`, `--vo`, `--windowed`, `--audio-passthrough`, `--hwdec`,
+  `--dry-run`, and passthrough args after `--` — not `--seconds`/`--shuffle`, which mean nothing with
+  nothing queued) and calls the new `session::run_idle`.
+- `session::run_idle` reuses `mpv_args` completely unmodified — it already builds an idle,
+  real-window, no-playlist mpv command line for every caller, since the playlist is always sent over
+  IPC rather than on the command line (see that function's own long-standing comment on why). The
+  only thing `run_idle` does differently from `session::run` is that it never sends a
+  `loadlist`/`loadfile` command after connecting: mpv's own `--idle=yes` keeps it open and waiting,
+  and mpv's own `--drag-and-drop` default is what actually plays a file dropped onto that window.
+  `run_idle` otherwise reuses `session::run`'s own spawn/connect error-handling and `--dry-run`
+  printing conventions verbatim, with none of the per-file result tracking that has nothing to track
+  here. It also cleans up its own IPC socket file once mpv exits, the same as `session::run` already
+  does at the end of an ordinary session — an adversarial review round caught this missing on the
+  first pass (every idle launch that ends normally, unlike a playlist session, has no "finished" state
+  but "the viewer quit mpv", so the cleanup line had nowhere else to live), now fixed.
+
+**Known, accepted limitation:** every exact-keyword arm is still checked before the new bare-path
+arm, so a file or folder literally named `play`, `scan`, `doctor`, etc. with no extension can never
+be opened via this dispatch — `lumen play` always runs the `play` subcommand. Deliberate: reordering
+this so a same-named path could shadow a subcommand would make the far more common case — typing an
+actual subcommand — silently do the wrong thing instead, which is worse than the narrow gap it would
+close. Real media files and directories essentially never collide with a reserved word.
+
+**The concrete, named effect:** `lumen some/movie.mkv` now plays that file exactly as `lumen play
+some/movie.mkv` always has — which is what both "Open With → lumen" and dropping a file onto a lumen
+desktop icon or Windows shortcut actually invoke, on their respective platforms, with zero
+lumen-side OS integration code beyond accepting that argv shape. `lumen` with no arguments, or `lumen
+play` with no path, opens a real mpv window with nothing queued and waits — the same experience VLC
+gives when started with no file — ready for a file to be opened from inside mpv or dropped onto its
+window.
+
+### Desktop integration: icon, `.desktop` entry, Windows shortcut
+
+The CLI/session-layer plumbing above is what the OS-level entry points actually need; what follows
+is the thinnest layer that gets a real icon in front of a user without building an installer.
+
+`crates/lumen-play/assets/` holds a generated placeholder icon (`lumen.png`, 256×256, and
+`lumen.ico`, a multi-resolution Windows icon built from the same source image) and a freedesktop
+`lumen.desktop` entry (`Exec=lumen %f`, `MimeType=` listing the container types this project actually
+handles, `Terminal=false`). Neither is branding work — both exist only so "Open With" and a desktop
+icon have something to show and a correct `Exec=`/shortcut target to invoke.
+
+- **Linux:** `scripts/linux/install-desktop-entry.sh`, shipped beside the binary by
+  `package-linux.sh`, installs the icon and desktop entry per-user
+  (`~/.local/share/{applications,icons}`), rewriting `Exec=` to the real resolved `lumen` path (PATH
+  takes precedence over the bundle's own copy, so an old extracted bundle's shortcut still resolves
+  correctly if a packaged install later supersedes it) rather than shipping a path that only happens
+  to be correct for one machine. `--uninstall` removes both files again. Idempotent — rerunning it
+  just overwrites the same two files. That rewrite is done with `awk`'s plain string concatenation,
+  not `sed` or bash's own `${var/pattern/replacement}` — an adversarial review round found and
+  reproduced, against the real built bundle, that both of those treat a bare `&` in the resolved path
+  as "the whole match" (silently corrupting the written `Exec=` line, exit 0, no warning) and `sed`
+  additionally treats a bare `|` (its own delimiter here) as a syntax error (a hard but at least
+  visible failure). A path like `~/Movies & TV` is not exotic for a media library tool, so this was a
+  real bug, not a theoretical one; both characters were re-tested against the fix and now round-trip
+  correctly.
+- **Windows:** `scripts/windows/Install-LumenShortcut.ps1`, shipped beside `lumen.exe` by
+  `package-windows.sh`, creates a Desktop shortcut (`-StartMenu` adds one there too) targeting
+  `lumen.exe` with no arguments and the bundled `.ico`, using only the `WScript.Shell` COM object —
+  no extra module, the same reasoning `Install-LumenServeTask.ps1` already gives for using only the
+  built-in `ScheduledTasks` module. `-Uninstall` removes both shortcuts again.
+
+Both installers were run for real in this environment (sandboxed `$HOME`/`TMPDIR`, against the
+actual binary `package-linux.sh` produces) for the Linux side, proving the installed `Exec=` line
+resolves to the real binary, survives a rerun, and is cleanly removed by `--uninstall`. The Windows
+script could not be executed in this Linux-only environment — no `pwsh`/`powershell` is available —
+so it was instead written to, and carefully checked against, the exact style and PowerShell idioms
+`Install-LumenServeTask.ps1` already uses successfully in this same repository.
+
+### What this deliberately leaves unwired (Phase 2)
+
+No GUI shell wraps mpv's window, deliberately: an abandoned Tauri spike
+(`spikes/s1-compositing/ui/src-tauri/tauri.conf.json`) already has `"dragDropEnabled": false`, with a
+comment that embedding mpv's render surface inside another GUI framework's window breaks
+drag-and-drop on Windows — giving mpv its own native top-level window, as this section does,
+sidesteps that known failure mode entirely rather than risking reproducing it. No `.deb`/`.rpm`/MSI
+installer exists either — the two scripts above are the no-package path, run by hand from an
+extracted release bundle, not a double-clickable installer in their own right. The broader
+VLC-beating UI shell and server-side features asked about afterward remain unscoped, by agreement,
+until described concretely in a later round.
+
+### Test strategy
+
+`crates/lumen-play/tests/cli_dispatch.rs`, four tests against the real compiled binary:
+`a_bare_existing_path_with_no_subcommand_plays_it_like_play` encodes a real clip with `ffmpeg` and
+proves a bare path argument actually plays it end to end, headlessly (`--vo null`, matching this
+crate's established no-GPU-dependency testing convention);
+`an_unrecognized_argument_that_is_not_a_real_path_still_shows_usage` is the regression guard that an
+unrecognised argument which is *not* a real path still gets the usage banner and exit 2, unchanged;
+`play_dry_run_with_no_positional_paths_queues_no_playlist` pins, via `--dry-run` (which
+`session::run_idle` guarantees never spawns mpv at all), that the printed command line carries no
+`--playlist` and nothing is ever `loadlist`-ed;
+`play_with_no_positional_paths_opens_an_idle_mpv_that_exits_cleanly_on_quit` launches the idle path
+for real, waits for `lumen`'s own "mpv is open and idle" line (confirming its own `Mpv::connect`
+succeeded against a genuinely running mpv), opens a second IPC connection to confirm `idle-active`
+really is `true`, sends mpv a real `quit`, and confirms `lumen` exits cleanly once mpv does — the
+same path a viewer closing an ordinary playback window already exercises. Wraps the spawned `lumen`
+process in the same `KillOnDrop` guard `remote_serve.rs` already uses, so a panic anywhere between
+spawning it and its own final `wait()` still kills it on unwind — an adversarial review round found
+and reproduced a real double-orphan (`lumen` stuck forever in its own `child.wait()` on the `mpv` it
+spawned, `mpv` itself never exiting on `--idle=yes` with nothing queued) on the handful of assertions
+between the two IPC connections that were not already guarded this way; this closes all of them
+uniformly instead of relying on one hand-placed `kill()` at the first such point.
+
+Deliberately left untested, as a matter of scope rather than oversight: mpv's own `--drag-and-drop`
+behavior, which is an upstream, independently-maintained mpv feature this crate never touches or
+overrides anywhere, so re-testing it here would not be testing any of `lumen`'s own code; and the
+literal zero-argument `None` dispatch arm's real-mpv launch, which is a two-line delegation to the
+already-tested `run("play", &[])` path and was instead verified by hand in this environment (a real
+mpv process starting, connecting over IPC, and exiting cleanly when told to quit) rather than
+automated, since doing so without a flag like `--vo null` to keep it GPU/display-independent would
+make an automated version of that one check flaky across machines for no further coverage gained.
+
+The two desktop-integration installers have no automated test (neither `cli_dispatch.rs` nor anywhere
+else) — `install-desktop-entry.sh` was instead run for real against a sandboxed `$HOME`/`TMPDIR` and
+the actual binary `package-linux.sh` produces, confirmed idempotent on a rerun and fully reversed by
+`--uninstall`; `Install-LumenShortcut.ps1` could not be run at all in this Linux-only environment and
+was only reviewed by eye against `Install-LumenServeTask.ps1`'s own already-shipped conventions.
+
+---
+
+## Why these six and not others
 
 Each engine above extends code that already exists and is already tested, rather than opening a new
 front. None require an account, a cloud service, or new infrastructure — consistent with the
@@ -604,8 +760,9 @@ project's stated LAN-first, offline-primary posture. Each closes a gap that was 
 actual source, not by extrapolating from the aspirational roadmap: a `library_version` nothing drove
 (now driven by a manual rescan trigger — see §A's own update note for exactly how much of the section
 that does and does not close), two fully-built crates nothing depends on, a fidelity model with no
-feedback loop, a headless server with no way to ask it how it's doing, and — §E, the newest of the
-five — a decision ladder whose own output nothing ever acted on. That is the bar for
+feedback loop, a headless server with no way to ask it how it's doing, a decision ladder whose own
+output nothing ever acted on, and — §F, the newest of the six — a CLI that could play a file but could
+never be *handed* one the way every other player on the desktop is. That is the bar for
 "engineering-grade" this document tries to hold itself to — a precise, named gap in real code, a
 design that reuses this codebase's own established patterns, and an explicit test strategy, for every
 item.

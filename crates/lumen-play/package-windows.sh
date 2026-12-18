@@ -48,6 +48,12 @@ cp "$EXE" "$OUT/"
 cp "$ROOT/crates/lumen-play/README.md" "$OUT/README.md"
 cp "$ROOT/scripts/windows/Install-LumenServeTask.ps1" "$OUT/"
 
+# The desktop icon, so a Desktop/Start Menu shortcut can be created the moment this bundle is
+# extracted -- "Open With" and dropping a file onto it (and the idle-launch bare double-click) all
+# need nothing more than that shortcut; see `docs/15` §F.
+cp "$ROOT/crates/lumen-play/assets/lumen.ico" "$OUT/"
+cp "$ROOT/scripts/windows/Install-LumenShortcut.ps1" "$OUT/"
+
 cat > "$OUT/START-HERE.txt" <<'TXT'
 lumen — media library player and test harness
 =============================================
@@ -82,7 +88,16 @@ lumen — media library player and test harness
 
    Playback controls are mpv's own: space, arrows, f for fullscreen, q to quit.
 
-6. To let a phone pair with this machine and control playback over the LAN, either run it in a
+6. Just want to open it like a regular media player, no console window?
+
+       .\Install-LumenShortcut.ps1
+
+   adds a Lumen shortcut to your Desktop (add -StartMenu for one there too). From there, double-
+   click to open an idle player window, or drop a video or audio file onto the shortcut (or use
+   "Open with") to play it instantly. Remove it again with:
+   .\Install-LumenShortcut.ps1 -Uninstall
+
+7. To let a phone pair with this machine and control playback over the LAN, either run it in a
    terminal you leave open:
 
        .\lumen.exe serve  "D:\Media"

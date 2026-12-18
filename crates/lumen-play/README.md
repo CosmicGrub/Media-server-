@@ -96,6 +96,28 @@ Exit codes: `0` everything played, `1` at least one file failed, `2` usage or se
 failure code is deliberate — a run that could not open half the library must not report success to a
 script.
 
+## Opening it like a regular media player
+
+No subcommand is needed for this part — it is what "Open With", a double-clicked desktop icon or
+shortcut, and dropping a file onto either one actually invoke:
+
+```bash
+lumen some/movie.mkv     # plays it, exactly like `lumen play some/movie.mkv`
+lumen                    # opens an idle window with nothing queued, like VLC with no file --
+lumen play               # drop a file onto it, or open one from inside mpv, to start playing
+```
+
+A desktop icon for either platform is one script away, shipped in the release bundle:
+
+```bash
+./install-desktop-entry.sh          # Linux: installs into ~/.local/share/{applications,icons}
+.\Install-LumenShortcut.ps1         # Windows: adds a Desktop shortcut (-StartMenu for one there too)
+```
+
+Both take `--uninstall`/`-Uninstall` to remove what they added. Dropping a file onto the icon or
+shortcut this creates plays it instantly, the same as dropping one onto an already-open mpv window —
+mpv's own native drag-and-drop, which `lumen` never touches or overrides.
+
 ## `lumen serve`: a LAN media server
 
 ```bash
