@@ -424,8 +424,8 @@ other message type in `RemoteScreen.kt` — a small "Server" card, not a new scr
 ## E. Local Playback Remux Preflight — the Ladder's First Real Executor
 
 **Shipped, narrowly.** `preflight::resolve_playable` (`crates/lumen-play/src/preflight.rs`), called
-from `session::run` for `lumen play`/`lumen test` local playback only, is this crate's first
-production caller.
+from `session::run` for `lumen play`/`lumen test` local playback, and from `remote::server.rs`'s
+`Play` dispatch for `lumen serve`, is this crate's first production caller.
 
 ### The gap, precisely
 
@@ -456,6 +456,52 @@ to the cache directory), and a file that genuinely needs a real video/audio tran
 burn-in, or out-of-band subtitle extraction is refused by `lumen-exec` and falls straight through to
 playing the original, exactly as it always has — because no real transcode engine exists anywhere in
 this workspace for this or any other caller to hand that work to.
+
+### `lumen serve`'s `Play` dispatch now runs the same preflight
+
+A client paired to `lumen serve` is, as far as this preflight is concerned, just another way of
+driving that server's own local mpv instance — there is no separate remote capability-matching
+problem to solve, and no wire-protocol change was needed to close this gap. `dispatch`'s `Play` arm
+(`remote::server.rs`) calls `resolve_remux_if_needed`, on the connection's own thread and strictly
+before `run_command` ever reaches the single mpv driver thread, mirroring exactly the reasoning the
+`Rescan` dispatch arm already documented for itself: an `ffprobe`/`ffmpeg` remux has nothing to do
+with mpv, and routing it through `ctx.commands` would block every other paired client's own commands
+behind it for as long as the remux takes.
+
+`resolve_remux_if_needed` looks up the matching `ScannedFile` for the requested (already
+library-contained) path from the server's own in-memory `Scan`, and falls back to playing the
+original path unchanged — matching every other fallback `resolve_playable` itself already takes — if
+no match is found (a file on disk that was never classified as playable, or was added after the last
+rescan).
+
+**One shared cache, not two.** `preflight::default_cache_dir()` is the single directory both local
+play and `lumen serve` resolve against (`std::env::temp_dir().join("lumen-remux-cache")`), swept for
+orphaned temp files once per `lumen play`/`lumen test` invocation as before, and now also once at
+`lumen serve` startup (mirroring `hls_cache_root`/`dash_cache_root`'s own eager-create-and-sweep
+pattern) rather than per-request, since a long-running server has no later moment that plays the
+"once per invocation" role. A file remuxed once by either entry point is reused by the other.
+
+**Coalescing concurrent `Play` requests for the same file.** `ServerContext::remux_locks` is a
+per-file `Mutex` in the same double-checked-locking shape as `hls_locks`/`dash_locks`, ensuring two
+paired clients independently choosing to play the same not-yet-remuxed file at the same moment
+coalesce onto one `ffmpeg` run rather than each paying the full remux cost. This is not purely an
+optimization — `preflight`'s own per-attempt temp filename is unique only across *processes*
+(`std::process::id()`), since its only previous caller (`session::run`) resolved files strictly one
+at a time, never concurrently, within a single process. `lumen serve` is multi-threaded by design
+(one thread per connection), so without this lock two threads in the same server process could end
+up inside `resolve_playable` for the same file at the same time, both writing to the same
+PID-suffixed temp file. The lock makes that impossible: within one process, resolves of the same
+file are now always serialized.
+
+It is not an *exact* mirror of `hls_locks`/`dash_locks`, in two respects, both explained in
+`remux_locks`'s own doc comment: it is keyed on the file's bare canonicalized path rather than a
+content fingerprint (path plus size and mtime), and it has no pre-lock "already built" fast path —
+both because, unlike HLS/DASH's own cheap metadata-only cache key, the remux's real cache key is not
+knowable without first running the ladder against a real `ffprobe` call, so there is no free
+pre-lock check to hoist above the lock. Neither difference weakens the coalescing property above;
+the coarser key can only ever share a lock between two distinct files unnecessarily, never let two
+different files collide in the cache, and the missing fast path costs one uncontended mutex
+acquisition on an already-cached replay, nothing more.
 
 ### Known limitation: AVI/ASF sources encoded with B-frames never actually remux
 
@@ -500,9 +546,6 @@ concurrently-launched `lumen test` processes, repeated across several rounds.
 
 ### What this deliberately leaves unwired
 
-- **Remote `Play` dispatch.** A client connected over `lumen serve` gets none of this; the paired-
-  server path does not call `preflight::resolve_playable` or `lumen-exec` at all. Agreed with the
-  user as the next, separate round — not attempted here.
 - **`/stream/` and HLS/DASH delivery.** `/stream/` still serves raw Direct Play bytes with no plan
   awareness, and HLS/DASH still goes through `lumen-segment`'s own independent `-c copy`-only
   segmenter. Neither route was touched.
@@ -537,6 +580,19 @@ limitation above falls back cleanly rather than ever producing a corrupt remux; 
 test` processes launched concurrently against the same source file and the same shared cache
 directory, repeated across several rounds, proving the cache never ends up holding a corrupted or
 half-written file no matter how their `ffmpeg` spawns interleave.
+
+The `lumen serve` side of this preflight (above) has its own equivalent real-process coverage, in
+`crates/lumen-play/tests/remote_serve.rs`, against a real `lumen serve` process, a real paired TLS
+client, and the same real `ffmpeg`/`ffprobe`/mpv: `an_avi_file_played_over_remote_serve_is_remuxed_before_mpv_opens_it`
+proves a paired client's `Play` request for an unaccepted container is remuxed before mpv ever opens
+it (read back via the state push's own `now_playing.path`, which must name the cache file, not the
+original AVI, and must itself sniff as a lossless Matroska stream copy of the source);
+`an_already_accepted_container_played_over_remote_serve_is_untouched` proves the converse — an
+already-accepted container is handed to mpv completely unchanged, with nothing written to the remux
+cache at all; and `two_clients_playing_the_same_new_avi_file_at_once_never_corrupt_the_shared_remux_cache`
+drives two independently paired connections to the same running server through a real race on the
+same brand-new file, proving `remux_locks`'s coalescing actually holds and the shared cache never
+ends up with a corrupted or half-written file.
 
 ---
 

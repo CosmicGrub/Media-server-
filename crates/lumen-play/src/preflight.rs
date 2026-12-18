@@ -8,10 +8,11 @@
 //! It never changes what mpv is actually told to open. Separately, `lumen-exec` can turn a
 //! [`lumen_playback::PlaybackPlan`] into a real `ffmpeg` remux and run it, but nothing in the shipped
 //! `lumen` binary calls it. This module is the first thing that does: for local `lumen play`/`lumen
-//! test`, before mpv opens a file, run it through the same ladder against the same native reference
-//! profile `fidelity.rs` already uses, and when the plan is a pure, lossless remux `lumen-exec` can
-//! actually execute, do that remux into a cache file and hand mpv the cache file's path instead of
-//! the original.
+//! test`, and for `lumen serve`'s own `Play` dispatch (`remote::server.rs`'s driver mpv instance is
+//! itself a local player as far as this module is concerned — see `docs/15` §E), before mpv opens a
+//! file, run it through the same ladder against the same native reference profile `fidelity.rs`
+//! already uses, and when the plan is a pure, lossless remux `lumen-exec` can actually execute, do
+//! that remux into a cache file and hand mpv the cache file's path instead of the original.
 //!
 //! **Remux-tier only, by construction.** [`resolve_playable`] never asks `lumen-exec` to do anything
 //! beyond [`lumen_exec::RemuxJob::from_plan`]'s own scope: a real video or audio transcode, subtitle
@@ -62,7 +63,20 @@ use crate::fidelity::{audio_codec, subtitle_codec, video_codec};
 use crate::json::{self, Value};
 use crate::scan::ScannedFile;
 
-/// The single entry point `session.rs` calls per file, right before building the playlist.
+/// Where this preflight builds and caches container-remuxes, shared by every caller rather than one
+/// directory per entry point: local `lumen play`/`lumen test` (`session::run`) and `lumen serve`
+/// (`remote::server::run`) both resolve the same way, against the same native reference profile (a
+/// client paired to `lumen serve` plays what the server's own local mpv instance plays — see
+/// `docs/15` §E), so a file remuxed once by either path is reused by the other rather than remuxed
+/// again under a second, separate cache. One directory under the OS temp directory, not per-process:
+/// the whole point of a cache is to outlive any one `lumen` invocation.
+pub(crate) fn default_cache_dir() -> PathBuf {
+    std::env::temp_dir().join("lumen-remux-cache")
+}
+
+/// The entry point both local playback (`session.rs`, right before building the playlist) and
+/// `lumen serve` (`remote::server.rs`, on a connection thread before a `Play` command ever reaches
+/// mpv) call per file, against a shared `cache_dir` — see [`default_cache_dir`].
 ///
 /// Returns `scanned.path` unchanged in every case where this preflight cannot, or does not need to,
 /// do anything: no sniffed container, no `ffprobe`, unparsable `ffprobe` output, no video or audio

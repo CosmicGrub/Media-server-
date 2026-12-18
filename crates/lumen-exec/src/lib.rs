@@ -13,27 +13,29 @@
 //! or job queue here -- a real production remux service needs all three, and none of them belong in
 //! the crate that only knows how to build one correct `ffmpeg` invocation and run it once.
 //!
-//! **Now wired, but only into local `lumen play`/`lumen test` preflight -- everything else below is
-//! still as unwired as this paragraph used to say the whole crate was.** `lumen-play`'s
-//! `preflight::resolve_playable` (`crates/lumen-play/src/preflight.rs`) is this crate's first real
-//! caller: before mpv opens a file for local playback, it runs the file through the same decision
-//! ladder `fidelity.rs` already uses to *predict* a tier, against the same hardcoded native reference
+//! **Now wired into local `lumen play`/`lumen test` and `lumen serve`'s `Play` dispatch -- the
+//! `/stream/` route and HLS/DASH delivery below are still as unwired as this paragraph used to say
+//! the whole crate was.** `lumen-play`'s `preflight::resolve_playable`
+//! (`crates/lumen-play/src/preflight.rs`) is this crate's first real caller: before mpv opens a file
+//! -- for local playback, or for a `Play` command a paired `lumen serve` client sent, which drives
+//! that same server's own local mpv instance -- it runs the file through the same decision ladder
+//! `fidelity.rs` already uses to *predict* a tier, against the same hardcoded native reference
 //! profile, and when the resulting plan is container-remux-shaped -- exactly the plans
 //! [`RemuxJob::from_plan`] accepts -- calls [`RemuxJob::from_plan`] and [`execute`] for real, handing
 //! mpv the remuxed cache file instead of the original. Everything that function refuses (a real
 //! video/audio transcode, burn-in, out-of-band subtitle extraction) falls straight through to playing
-//! the original file unchanged, exactly as every file played before this wiring existed.
+//! the original file unchanged, exactly as every file played before this wiring existed. See
+//! `docs/15` §E for both callers.
 //!
-//! That is the whole extent of it. Remote `Play` dispatch (`remote/server.rs`), the `/stream/` route,
-//! and HLS/DASH delivery still do not call this crate at all: `/stream/` serves raw Direct Play bytes
-//! with no plan awareness, HLS/DASH delivery goes through `lumen-segment`'s own independent
-//! `-c copy`-only segmenter, and a client connecting over `lumen serve` gets none of the preflight
-//! above -- that remains a separate, later step, not done by this change. And no real transcode
-//! engine exists anywhere in this workspace for either path to call even if it wanted to: this crate
-//! only ever executes a plan that is still, in substance, a remux. Whenever the playback ladder
-//! decides on anything beyond that -- for *any* caller, local or remote -- there is still no code
-//! path in the shipped binary that acts on it. Do not assume more of `lumen-play` exercises this
-//! crate than `preflight.rs`'s own module doc describes.
+//! That is the whole extent of it. The `/stream/` route and HLS/DASH delivery still do not call this
+//! crate at all: `/stream/` serves raw Direct Play bytes with no plan awareness, and HLS/DASH
+//! delivery goes through `lumen-segment`'s own independent `-c copy`-only segmenter -- both remain a
+//! separate, later step, not done by this change. And no real transcode engine exists anywhere in
+//! this workspace for either path to call even if it wanted to: this crate only ever executes a plan
+//! that is still, in substance, a remux. Whenever the playback ladder decides on anything beyond that
+//! -- for *any* caller, local or remote -- there is still no code path in the shipped binary that
+//! acts on it. Do not assume more of `lumen-play` exercises this crate than `preflight.rs`'s own
+//! module doc describes.
 
 mod job;
 mod run;

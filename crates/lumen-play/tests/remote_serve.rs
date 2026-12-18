@@ -1271,26 +1271,53 @@ fn raw_reply(tls: &mut ClientTls, id: &str, request_body: &str) -> String {
 /// `rescan_makes_library_version_real_and_reflects_a_newly_added_file` above already performs once,
 /// factored out here because both automatic-rescan tests below need to repeat it verbatim.
 fn spawn_paired_server(dir: &std::path::Path, port: u16) -> (KillOnDrop, ClientTls) {
+    let (server, tls, _fingerprint, _token) = spawn_paired_server_with_env(dir, port, &[]);
+    (server, tls)
+}
+
+/// [`spawn_paired_server`], with extra environment variables set on the spawned `lumen serve`
+/// process, and also returning the server's TLS fingerprint and this connection's pairing token --
+/// everything a caller needs to open a *second*, independently authenticated connection to the same
+/// running server (the pairing code itself is single-use and already consumed by the time this
+/// returns, so a second connection must authenticate with the token instead, exactly the way a
+/// returning real client would -- see the token-based `auth` path `a_client_pairs_plays_seeks_...`
+/// above already exercises).
+///
+/// `extra_env` is needed by this file's remux-preflight tests, which must point `TMPDIR` at their own
+/// directory rather than the real system temp directory, since `preflight::default_cache_dir()` is
+/// not configurable from the CLI and lands under `std::env::temp_dir()` by construction (see that
+/// function's own doc comment). Without this, concurrently-running tests in this crate's own test
+/// suite would all share one real `/tmp/lumen-remux-cache` and could collide on, or race to create,
+/// the same cache files -- `local_remux_preflight.rs`'s own per-test `TMPDIR` isolates the same way,
+/// for the same reason. Every other call site passes `&[]` and is unaffected.
+fn spawn_paired_server_with_env(
+    dir: &std::path::Path,
+    port: u16,
+    extra_env: &[(&str, &std::ffi::OsStr)],
+) -> (KillOnDrop, ClientTls, String, String) {
     let config_dir = dir.join("config");
     let bin = env!("CARGO_BIN_EXE_lumen");
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args([
+        "serve",
+        dir.to_str().unwrap(),
+        "--port",
+        &port.to_string(),
+        "--bind",
+        "127.0.0.1",
+        "--",
+        "--vo=null",
+        "--ao=null",
+        "--force-window=no",
+    ])
+    .env("XDG_CONFIG_HOME", &config_dir)
+    .env("APPDATA", &config_dir)
+    .env("HOME", &config_dir);
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
     let mut server = KillOnDrop(
-        std::process::Command::new(bin)
-            .args([
-                "serve",
-                dir.to_str().unwrap(),
-                "--port",
-                &port.to_string(),
-                "--bind",
-                "127.0.0.1",
-                "--",
-                "--vo=null",
-                "--ao=null",
-                "--force-window=no",
-            ])
-            .env("XDG_CONFIG_HOME", &config_dir)
-            .env("APPDATA", &config_dir)
-            .env("HOME", &config_dir)
-            .stdout(std::process::Stdio::piped())
+        cmd.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("lumen must be runnable"),
@@ -1336,8 +1363,9 @@ fn spawn_paired_server(dir: &std::path::Path, port: u16) -> (KillOnDrop, ClientT
         .unwrap();
     let paired = read_reply(&mut tls);
     assert_eq!(paired.ty().as_deref(), Some("paired"));
+    let token = paired.str("token").expect("a paired reply must carry a token");
 
-    (server, tls)
+    (server, tls, fingerprint, token)
 }
 
 /// Mirrors `library_watch::WATCHER_DEBOUNCE` (1.5s). Duplicated here, named, rather than left as an
@@ -2600,4 +2628,316 @@ fn drive_mpv_touches_the_playing_marker_while_real_mpv_is_actually_playing() {
         std::thread::sleep(Duration::from_millis(200));
     }
     assert!(went_stale, "the marker must stop being touched once mpv has nothing left to play");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Remote `Play` dispatch now runs the same local container-remux preflight local `lumen play`/`lumen
+// test` already had wired (docs/15 §E) -- `dispatch`'s `Play` arm calls `resolve_remux_if_needed`
+// before `run_command` ever reaches mpv (`remote/server.rs`). These tests prove that against a real
+// `lumen serve` process, a real paired TLS client, and real `ffmpeg`/`ffprobe`/mpv -- not against
+// `preflight::resolve_playable` directly, which is `pub(crate)` and already covered end to end from
+// the local-play side by `local_remux_preflight.rs`.
+
+/// `ffmpeg`/`ffprobe` both real and on `PATH`, on top of [`mpv_on_path`] -- every test below needs
+/// all three: `mpv` to run the server's driver instance, `ffmpeg`/`ffprobe` for the remux itself.
+fn remux_tools_available() -> bool {
+    if !mpv_on_path() {
+        eprintln!("skipping: mpv is not on PATH in this environment");
+        return false;
+    }
+    for (name, arg) in [("ffmpeg", "-version"), ("ffprobe", "-version")] {
+        let ok = std::process::Command::new(name)
+            .arg(arg)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("skipping: {name} is not on PATH in this environment");
+            return false;
+        }
+    }
+    true
+}
+
+fn ffmpeg(args: &[&str]) {
+    let status = std::process::Command::new("ffmpeg")
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("ffmpeg must be runnable");
+    assert!(status.success(), "fixture encode failed: ffmpeg {args:?}");
+}
+
+/// A short AVI/H.264/AC3 fixture. `reference_native()` (`lumen-caps`) does not accept AVI, so this
+/// is the one practical, reachable trigger for `preflight::resolve_playable`'s remux path -- see that
+/// module's own doc comment. `-preset ultrafast` disables B-frames, side-stepping the real, documented
+/// AVI/ASF B-frame limitation `docs/15` §E and `local_remux_preflight.rs` already cover in depth; this
+/// file only needs one fixture guaranteed to actually remux, not a second exploration of that
+/// limitation from the server side too.
+fn make_avi_h264_ac3(path: &std::path::Path) {
+    ffmpeg(&[
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x90:rate=8:duration=2",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=2",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-c:a",
+        "ac3",
+        "-f",
+        "avi",
+        path.to_str().unwrap(),
+    ]);
+}
+
+/// Real `(codec_type, codec_name)` pairs, in stream order, read back with a real `ffprobe`. Mirrors
+/// `local_remux_preflight.rs`'s own helper of the same name exactly (including its ffprobe csv
+/// field-order note: ffprobe emits `codec_name` before `codec_type` regardless of the order named in
+/// `-show_entries`) -- duplicated rather than shared because this crate's integration tests are each
+/// their own standalone binary, with no shared support module between them.
+fn probe_streams(path: &std::path::Path) -> Vec<(String, String)> {
+    let out = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .expect("ffprobe must be runnable");
+    assert!(
+        out.status.success(),
+        "ffprobe failed on {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut parts = l.splitn(2, ',');
+            let name = parts.next()?.trim().to_string();
+            let kind = parts.next()?.trim().to_string();
+            Some((kind, name))
+        })
+        .collect()
+}
+
+fn probe_format(path: &std::path::Path) -> String {
+    let out = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "format=format_name", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .expect("ffprobe must be runnable");
+    String::from_utf8_lossy(&out.stdout).trim().trim_matches('"').to_string()
+}
+
+/// Reads messages on `tls` until a `state` push names a file now playing, returning the resolved
+/// path mpv actually reports back via its own live `path` property (`read_state` in
+/// `remote/server.rs`) -- which is, directly, whatever string `dispatch`'s `Play` arm handed to
+/// `CommandBody::Play`, after `resolve_remux_if_needed` has already run. An earlier idle `state` with
+/// nothing playing may arrive first, since the driver thread polls on its own schedule, so this keeps
+/// reading until one actually names a path rather than trusting the very next line.
+fn wait_for_reported_path(tls: &mut ClientTls) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while std::time::Instant::now() < deadline {
+        let msg = read_message(tls);
+        if msg.ty().as_deref() == Some("state")
+            && let Some(serde_json_lite::Val::Map(np)) = msg.0.get("now_playing")
+            && let Some(serde_json_lite::Val::Str(reported)) = np.get("path")
+        {
+            return reported.clone();
+        }
+    }
+    panic!("expected an unprompted state push naming the file now playing");
+}
+
+/// Sends `play` for `path`, then waits for the `state` push naming it -- see
+/// [`wait_for_reported_path`] for what "reports back" means and why this cannot just trust the very
+/// next line.
+fn play_and_read_reported_path(tls: &mut ClientTls, id: &str, path: &std::path::Path) -> String {
+    let escaped = path.to_str().unwrap().replace('\\', "\\\\").replace('"', "\\\"");
+    tls.write_all(request(id, &format!("\"type\":\"play\",\"path\":\"{escaped}\"")).as_bytes())
+        .unwrap();
+    let play_reply = read_reply(tls);
+    assert_eq!(play_reply.bool("ok"), Some(true), "play must be accepted: {:?}", play_reply.0);
+    wait_for_reported_path(tls)
+}
+
+#[test]
+fn an_avi_file_played_over_remote_serve_is_remuxed_before_mpv_opens_it() {
+    if !remux_tools_available() {
+        return;
+    }
+
+    let dir = TempDir::new("remux-avi");
+    let avi = dir.0.join("Movie.avi");
+    make_avi_h264_ac3(&avi);
+    let tmp_dir = dir.0.join("tmp");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let port = 18000 + (std::process::id() % 2000) as u16;
+    let (mut server, mut tls, ..) =
+        spawn_paired_server_with_env(&dir.0, port, &[("TMPDIR", tmp_dir.as_os_str())]);
+
+    let reported = play_and_read_reported_path(&mut tls, "2", &avi);
+
+    // The whole point of this preflight: mpv is never told to open the AVI file directly. It is
+    // handed a different, cache-produced path instead.
+    assert_ne!(
+        reported,
+        avi.to_str().unwrap(),
+        "lumen serve must hand mpv the remuxed cache file, not the original AVI, for a container \
+         reference_native() does not accept"
+    );
+    let reported_path = PathBuf::from(&reported);
+    assert!(
+        reported_path.starts_with(&tmp_dir),
+        "the remux must land under this test's own isolated cache directory ({}), got {reported}",
+        tmp_dir.display()
+    );
+    assert!(
+        reported_path.is_file(),
+        "the path mpv reported playing must actually exist: {reported}"
+    );
+
+    // The remux must be a real, lossless stream copy: same codecs as the AVI source, carried into a
+    // container `reference_native()` does accept.
+    assert_eq!(probe_format(&reported_path), "matroska,webm");
+    let original_streams = probe_streams(&avi);
+    let remuxed_streams = probe_streams(&reported_path);
+    assert_eq!(
+        remuxed_streams, original_streams,
+        "a pure stream-copy remux must carry the exact same codecs straight through"
+    );
+
+    let _ = server.kill();
+    let _ = server.wait();
+}
+
+#[test]
+fn an_already_accepted_container_played_over_remote_serve_is_untouched() {
+    if !remux_tools_available() {
+        return;
+    }
+
+    let dir = TempDir::new("remux-mkv");
+    let file = encode_probe_file(&dir.0);
+    let tmp_dir = dir.0.join("tmp");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let port = 18000 + (std::process::id() % 2000) as u16 + 1;
+    let (mut server, mut tls, ..) =
+        spawn_paired_server_with_env(&dir.0, port, &[("TMPDIR", tmp_dir.as_os_str())]);
+
+    let reported = play_and_read_reported_path(&mut tls, "2", &file);
+
+    // Matroska is already in `reference_native()`'s accepted list, so nothing should have been
+    // remuxed at all -- mpv must be told to open the exact original file.
+    assert_eq!(
+        reported,
+        file.to_str().unwrap(),
+        "an already-accepted container must be played unchanged, not remuxed"
+    );
+    let cache_dir = tmp_dir.join("lumen-remux-cache");
+    assert!(
+        !cache_dir.is_dir() || cache_entries_remote(&cache_dir).is_empty(),
+        "nothing should have been written to the remux cache for an already-accepted container"
+    );
+
+    let _ = server.kill();
+    let _ = server.wait();
+}
+
+/// Every file sitting in `cache_dir` -- empty when the directory was never created (nothing ever
+/// needed remuxing) or exists but has nothing in it. Named distinctly from
+/// `local_remux_preflight.rs`'s own `cache_entries` only because the two are separate compilation
+/// units; there is nothing to actually share between them.
+fn cache_entries_remote(cache_dir: &std::path::Path) -> Vec<PathBuf> {
+    std::fs::read_dir(cache_dir)
+        .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn two_clients_playing_the_same_new_avi_file_at_once_never_corrupt_the_shared_remux_cache() {
+    if !remux_tools_available() {
+        return;
+    }
+
+    let dir = TempDir::new("remux-concurrent");
+    let avi = dir.0.join("Shared.avi");
+    make_avi_h264_ac3(&avi);
+    let tmp_dir = dir.0.join("tmp");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let port = 18000 + (std::process::id() % 2000) as u16 + 2;
+    let (mut server, mut tls_a, fingerprint, token) =
+        spawn_paired_server_with_env(&dir.0, port, &[("TMPDIR", tmp_dir.as_os_str())]);
+
+    // A second, independently authenticated connection to the same running server -- the pairing
+    // code itself is single-use and already consumed by `spawn_paired_server_with_env`, so this
+    // connection authenticates with the token instead, exactly the way a returning real client would
+    // (the same token-based `auth` path `a_client_pairs_plays_seeks_...` above already exercises).
+    let mut tls_b = connect_tls(port, &fingerprint, Duration::from_secs(10));
+    tls_b
+        .write_all(request("auth", &format!("\"type\":\"auth\",\"token\":\"{token}\"")).as_bytes())
+        .unwrap();
+    assert_eq!(
+        read_reply(&mut tls_b).bool("ok"),
+        Some(true),
+        "the token issued on pairing must authenticate a second connection"
+    );
+
+    // Issue both `Play` requests for the exact same, brand-new file back to back, before reading
+    // either reply -- deliberately racing two connection threads inside the one `lumen serve`
+    // process against `resolve_remux_if_needed`'s `remux_locks`, which is what this test exists to
+    // prove is safe (see that field's own doc comment for the corruption it guards against: without
+    // it, both threads could end up writing to the exact same PID-suffixed temp file at once).
+    let escaped = avi.to_str().unwrap().replace('\\', "\\\\").replace('"', "\\\"");
+    tls_a
+        .write_all(request("a", &format!("\"type\":\"play\",\"path\":\"{escaped}\"")).as_bytes())
+        .unwrap();
+    tls_b
+        .write_all(request("b", &format!("\"type\":\"play\",\"path\":\"{escaped}\"")).as_bytes())
+        .unwrap();
+
+    let reply_a = read_reply(&mut tls_a);
+    let reply_b = read_reply(&mut tls_b);
+    assert_eq!(
+        reply_a.bool("ok"),
+        Some(true),
+        "play must be accepted on connection a: {:?}",
+        reply_a.0
+    );
+    assert_eq!(
+        reply_b.bool("ok"),
+        Some(true),
+        "play must be accepted on connection b: {:?}",
+        reply_b.0
+    );
+
+    // There is exactly one mpv instance and exactly one deterministic cache key for this file, so
+    // both connections' own `state` pushes must agree on the same resolved path once each catches up
+    // -- regardless of which of the two `Play` commands the single driver thread actually applied
+    // last.
+    let reported_a = wait_for_reported_path(&mut tls_a);
+    let reported_b = wait_for_reported_path(&mut tls_b);
+    assert_eq!(reported_a, reported_b, "both connections must agree on the same resolved path");
+
+    let reported_path = PathBuf::from(&reported_a);
+    assert!(reported_path.is_file(), "the resolved path must actually exist: {reported_a}");
+    assert_eq!(probe_format(&reported_path), "matroska,webm");
+    assert_eq!(
+        probe_streams(&reported_path),
+        probe_streams(&avi),
+        "the shared cache file must be a correct, uncorrupted stream copy of the source regardless \
+         of how the two concurrent remux attempts interleaved"
+    );
+
+    let _ = server.kill();
+    let _ = server.wait();
 }

@@ -360,7 +360,7 @@ pub fn run(
     let playable_paths: Vec<PathBuf> = if opts.dry_run {
         files.iter().map(|f| f.path.clone()).collect()
     } else {
-        let cache_dir = tmp.join("lumen-remux-cache");
+        let cache_dir = crate::preflight::default_cache_dir();
         let _ = std::fs::create_dir_all(&cache_dir);
         // Once per invocation, before any file is resolved -- never once per file, which would
         // repeat the same directory scan for no benefit on a large library. See its own doc comment

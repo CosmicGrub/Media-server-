@@ -320,6 +320,42 @@ struct ServerContext {
     /// rely on for a file the index says is unchanged, without re-reading its bytes to get it again.
     /// Always empty and unused when `index_db` is `None`.
     scan_cache: Mutex<HashMap<PathBuf, ScannedFile>>,
+    /// Where `preflight::resolve_playable` builds and caches container-remuxes for `Play` — see
+    /// `preflight::default_cache_dir`, which this is always set from. Shared with local `lumen
+    /// play`/`lumen test`, not a `lumen serve`-only directory, so the same file is never remuxed
+    /// twice just because it was played through two different entry points.
+    remux_cache_dir: PathBuf,
+    /// Per-file generation locks for the remux preflight, in the same double-checked-locking shape
+    /// as `hls_locks`/`dash_locks` (same entry-never-removed growth argument too — see either
+    /// field's own doc comment) but not an exact mirror of either, in two respects:
+    ///
+    /// - **Keyed on the file's own canonicalized path alone** (the same string
+    ///   `resolve_remux_if_needed` already has in hand), not on a content fingerprint the way
+    ///   `hls_locks`/`dash_locks` are keyed on a hash of path *plus size and mtime*. A coarser,
+    ///   path-only key is still safe here — it can only ever make two genuinely different remux
+    ///   attempts share a lock unnecessarily, never let two different files share a cache entry —
+    ///   and a content fingerprint is not available to key on up front anyway: unlike HLS/DASH's
+    ///   own key (a cheap hash of metadata this code already has), the remux's actual cache key is
+    ///   `preflight::resolve_playable`'s own `cache_output_path`, which is not knowable until after
+    ///   the ladder has decided a container — which itself needs a real `ffprobe` call. There is no
+    ///   free pre-lock computation of the real key the way HLS/DASH have.
+    /// - **No pre-lock "already built" fast path.** `hls::ensure_ready`/`dash`'s equivalent check
+    ///   `cache_dir.is_dir()` before ever touching the lock map, so a replay of an already-cached
+    ///   file costs no lock at all. `resolve_remux_if_needed` cannot do the same, for the same
+    ///   reason as above — whether this file is already cached is itself something only
+    ///   `preflight::resolve_playable`'s own internal `output.is_file()` check can answer, and that
+    ///   check needs the ladder's decision too. Every `Play` request for this file therefore takes
+    ///   this lock, even one replaying an already-cached result — a small, acceptable cost (one
+    ///   uncontended mutex acquisition), not a correctness concern.
+    ///
+    /// What *is* preserved, and is the actual point of this field: two paired clients independently
+    /// choosing to play the same not-yet-remuxed file at the same moment coalesce onto one `ffmpeg`
+    /// run rather than each paying the full remux cost — and, more than a mere optimization, this is
+    /// what keeps two connection threads in this same process from ever both being inside
+    /// `preflight::resolve_playable` for the same file at once, which matters because `preflight`'s
+    /// own per-attempt temp filename is unique only across *processes* (`std::process::id()`), not
+    /// across threads within one.
+    remux_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 /// Run the server. Blocks until the process is killed — this is meant to run in the foreground of a
@@ -502,6 +538,22 @@ pub fn run(
         log(&format!("note: {}", crate::ffmpegbin::install_hint()));
     }
 
+    // `preflight`'s own cache, shared with local `lumen play`/`lumen test` — see
+    // `preflight::default_cache_dir`'s doc comment. Created eagerly and swept once here, at startup,
+    // not once per `Play` request: the same reasoning `hls_cache_root`/`dash_cache_root` just above
+    // already apply to their own caches. A `lumen serve` process can run for weeks, so this is the
+    // adaptation of local play's own "once per invocation" sweep (`session::run`) to "once per
+    // startup" for a process that has no later moment that plays the same role.
+    let remux_cache_dir = crate::preflight::default_cache_dir();
+    if let Err(e) = std::fs::create_dir_all(&remux_cache_dir) {
+        log(&format!(
+            "warning: could not create the local playback remux cache directory {}: {e}",
+            remux_cache_dir.display()
+        ));
+    } else {
+        crate::preflight::sweep_stale_temp_files(&remux_cache_dir);
+    }
+
     let code = pairing::generate_code(random_u32());
     log(&format!(
         "pairing code: {code}  (valid {} minutes; enter it once in a client, which then stores a \
@@ -540,6 +592,8 @@ pub fn run(
         rescan_lock: Mutex::new(()),
         index_db: index_db.clone(),
         scan_cache,
+        remux_cache_dir,
+        remux_locks: Mutex::new(HashMap::new()),
     });
 
     // `docs/15` §A's automatic-rescan phase-2 item, on top of the manual `ClientMessage::Rescan`
@@ -1048,7 +1102,10 @@ fn dispatch(msg: ClientMessage, ctx: &ServerContext, authed: &mut bool) -> Serve
             ServerMessage::Reply { id, result: ReplyBody::Library(entries) }
         }
         ClientMessage::Play { path, .. } => match resolve_playable_path(ctx, &path) {
-            Ok(real_path) => run_command(ctx, id, CommandBody::Play(real_path)),
+            Ok(real_path) => {
+                let playable = resolve_remux_if_needed(ctx, &real_path);
+                run_command(ctx, id, CommandBody::Play(playable))
+            }
             Err(message) => ServerMessage::Error { id, message },
         },
         ClientMessage::Pause { .. } => run_command(ctx, id, CommandBody::Pause),
@@ -1399,6 +1456,51 @@ fn contain_within_library(library_root: &Path, requested: &str) -> Result<String
         return Err(REFUSED.into());
     }
     Ok(real.to_string_lossy().into_owned())
+}
+
+/// Resolve `real_path` — already confirmed by [`resolve_playable_path`] to sit inside the library —
+/// to the path mpv should actually be told to open: the original file, unless `lumen_playback`'s
+/// ladder would remux this exact file into a container a native client Direct Plays, in which case
+/// the stream-copy remux `preflight::resolve_playable` produces (or already produced, and reuses from
+/// `ctx.remux_cache_dir`) — see that module's own doc comment and `docs/15` §E, which documents this
+/// same preflight already wired into local `lumen play`/`lumen test`. A client paired to `lumen serve`
+/// is, as far as this preflight is concerned, just another way of driving the server's own local mpv
+/// instance, so the exact same native reference profile (`fidelity::native_profile`) applies — this
+/// is local playback steered remotely, not a separate capability-matching problem.
+///
+/// Called from `dispatch`'s `Play` arm, on this connection's own thread, strictly before
+/// `run_command` ever sends anything to the single mpv driver thread — the same reasoning
+/// `Rescan`'s own dispatch arm already gives for running there instead of through `ctx.commands`: an
+/// `ffprobe`/`ffmpeg` remux has nothing to do with mpv, and routing it through that channel would
+/// block every other paired client's own commands behind it for as long as the remux takes.
+///
+/// Falls back to `real_path` unchanged — never blocking or corrupting playback of the original file —
+/// when no [`ScannedFile`] for this exact path exists in the current scan: a file that sits inside the
+/// library root but was never classified as playable, or was added to disk after the last scan or
+/// rescan. This matches every other fallback `preflight::resolve_playable` itself already takes.
+fn resolve_remux_if_needed(ctx: &ServerContext, real_path: &str) -> String {
+    let scanned = {
+        let scan = ctx.library.lock().unwrap();
+        scan.files.iter().find(|f| f.path.to_string_lossy() == real_path).cloned()
+    };
+    let Some(scanned) = scanned else {
+        return real_path.to_string();
+    };
+
+    // Coalesce concurrent resolves of the same file onto one `ffmpeg` run, and — just as
+    // importantly — ensure no two connection threads are ever inside `preflight::resolve_playable`
+    // for the same file at the same time. See `remux_locks`'s own doc comment for why the second
+    // part matters. Double-checked locking, the same shape `hls::ensure_ready`/`dash::ensure_ready`
+    // already use for their own per-key locks: look up (or create) this key's lock and immediately
+    // drop the map lock, so an unrelated file's `Play` request is never blocked behind this one.
+    let key_lock = {
+        let mut locks = ctx.remux_locks.lock().unwrap();
+        Arc::clone(locks.entry(real_path.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))))
+    };
+    let _guard = key_lock.lock().unwrap();
+    crate::preflight::resolve_playable(&scanned, &ctx.remux_cache_dir)
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn run_command(ctx: &ServerContext, id: String, body: CommandBody) -> ServerMessage {
