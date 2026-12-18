@@ -16,11 +16,13 @@
 mod calibration;
 mod dlna;
 mod ffmpegbin;
+mod ffprobebin;
 mod fidelity;
 mod ipc;
 mod json;
 mod library_watch;
 mod mpvbin;
+mod preflight;
 mod reindex;
 mod remote;
 mod report;

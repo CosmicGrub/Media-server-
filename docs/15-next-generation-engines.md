@@ -421,7 +421,126 @@ other message type in `RemoteScreen.kt` — a small "Server" card, not a new scr
 
 ---
 
-## Why these four and not others
+## E. Local Playback Remux Preflight — the Ladder's First Real Executor
+
+**Shipped, narrowly.** `preflight::resolve_playable` (`crates/lumen-play/src/preflight.rs`), called
+from `session::run` for `lumen play`/`lumen test` local playback only, is this crate's first
+production caller.
+
+### The gap, precisely
+
+`lumen_playback::plan()`/`select()` is a pure, correct, fully-tested decision ladder. Its only
+production caller anywhere in this workspace was `fidelity.rs`, and only to *predict* a tier for the
+`lumen test`/`lumen verify` report — never to change what actually gets played. `lumen-exec` can turn
+a `PlaybackPlan` into a real `ffmpeg` remux and run it, but until now nothing called it either: it was
+not even in `lumen-play`'s dependency graph. The ladder deciding something and that decision actually
+happening were two unconnected facts about this codebase.
+
+### What is now wired, and exactly how far it reaches
+
+Before mpv opens a file for local `lumen play`/`lumen test`, `resolve_playable` runs it through
+`lumen_playback::select`/`plan` against `fidelity::native_profile()` — the same hardcoded native
+reference profile `fidelity.rs` already uses to predict a tier, **not** a new real-local-machine
+capability probe (one still does not exist anywhere in this codebase). When the resulting plan is a
+pure, lossless stream-copy remux — exactly what `lumen_exec::RemuxJob::from_plan` accepts — a real
+`ffprobe` describes the file's streams, a real `ffmpeg` performs the remux into a cache file keyed on
+the source's own path/size/mtime (so replaying the same file, or a rescan revisiting it, never
+re-remuxes it), and mpv is handed that cache file instead of the original.
+
+**The concrete, named effect:** a file in AVI, ASF, FLV, Ogg, or MPEG-PS — the five containers
+`reference_native()` does not accept, even though mpv's own demuxer usually opens them directly
+anyway — whose video and audio codecs are otherwise fine gets stream-copied into Matroska before mpv
+opens it, with zero quality loss and zero re-encoding. That is the entire scope of the effect: a
+file already accepted by the native profile is untouched (no `ffprobe`, no `ffmpeg`, nothing written
+to the cache directory), and a file that genuinely needs a real video/audio transcode, subtitle
+burn-in, or out-of-band subtitle extraction is refused by `lumen-exec` and falls straight through to
+playing the original, exactly as it always has — because no real transcode engine exists anywhere in
+this workspace for this or any other caller to hand that work to.
+
+### Known limitation: AVI/ASF sources encoded with B-frames never actually remux
+
+Any AVI or ASF (WMV) source whose video stream was encoded with B-frames fails this remux attempt
+and falls back to playing the original file via mpv's own native demuxer — **always**, not
+occasionally, and independent of codec or color depth. `ffmpeg`'s AVI and ASF demuxers cannot
+represent a B-frame-reordered stream's presentation timestamps in a form its muxers (Matroska
+included) can carry through a stream copy, and fail outright with "Timestamps are unset in a packet
+for stream 0". This is a real, upstream ffmpeg/container limitation, not a bug in this crate, and
+not fixable from here — `resolve_playable`'s existing fallback (a failed `ffmpeg` run falls straight
+through to playing the original file, exactly as every other refused or failed remux already does)
+already handles it correctly and safely.
+
+This is a meaningful real-world narrowing of the feature's actual reach, worth stating plainly: most
+ordinary encoder settings default to using B-frames, so most real-world ripped AVI/ASF/WMV content
+never benefits from this remux path at all and simply falls back every time — only the minority of
+AVI/ASF files encoded without B-frames (for example with an `ultrafast`-style preset) are actually
+remuxed. `crates/lumen-play/tests/local_remux_preflight.rs`'s
+`avi_with_default_bframe_settings_falls_back_to_the_original_file_rather_than_a_corrupt_remux` and
+`asf_with_default_bframe_settings_falls_back_to_the_original_file_rather_than_a_corrupt_remux` prove
+the fallback with fixtures built using ordinary, non-`ultrafast` encoder settings (B-frames present,
+confirmed via `ffprobe`'s own `has_b_frames`) — the common real-world case the file's other,
+`ultrafast`-built AVI/ASF fixtures do not exercise.
+
+### Concurrency: the shared remux cache is safe under concurrent `lumen` processes
+
+`resolve_playable`'s cache directory is one fixed, shared location per machine
+(`std::env::temp_dir().join("lumen-remux-cache")`), not one per process, so two `lumen` processes
+resolving the same source file at the same time is a real scenario (the same library opened twice,
+a scan overlapping a still-running playback session, two users on a shared machine). `ffmpeg` never
+writes straight to the final, deterministic cache path: each attempt writes to its own temp file in
+the same cache directory, suffixed with that process's own `std::process::id()`, and only after
+`lumen_exec::execute` has independently verified the result (its own container-sniff check) is that
+temp file renamed onto the final path with `std::fs::rename` — a POSIX `rename(2)` on Unix and a
+`MoveFileExW`-with-`MOVEFILE_REPLACE_EXISTING` call on Windows, both of which replace an existing
+destination atomically rather than racing a delete-then-write. Two processes remuxing the same file
+therefore never target the same destination while writing, and whichever one finishes second simply
+replaces the first's (equally valid) output — never a half-written or corrupted file at the shared
+path. `crates/lumen-play/tests/local_remux_preflight.rs`'s
+`concurrent_resolves_of_the_same_file_never_corrupt_the_shared_cache` proves this against two real
+concurrently-launched `lumen test` processes, repeated across several rounds.
+
+### What this deliberately leaves unwired
+
+- **Remote `Play` dispatch.** A client connected over `lumen serve` gets none of this; the paired-
+  server path does not call `preflight::resolve_playable` or `lumen-exec` at all. Agreed with the
+  user as the next, separate round — not attempted here.
+- **`/stream/` and HLS/DASH delivery.** `/stream/` still serves raw Direct Play bytes with no plan
+  awareness, and HLS/DASH still goes through `lumen-segment`'s own independent `-c copy`-only
+  segmenter. Neither route was touched.
+- **Browser/remote client capability negotiation.** The wire protocol carries no capability message
+  of any kind yet, so there is nothing for a remote preflight to plan against even once that round
+  starts.
+- **Any real transcode.** `lumen-exec` only ever executes a plan that is still, in substance, a
+  remux — see its own module doc for the exact boundary. A real video or audio transcode engine
+  remains unbuilt, for every caller, local or remote.
+- **A real local-machine capability probe.** `fidelity::native_profile()` is the same hardcoded
+  reference profile this ladder already used for prediction, not a measurement of what this specific
+  machine's GPU/AVR/display can actually do.
+
+### Test strategy
+
+Real fixtures built with the real system `ffmpeg`, not mocks: an already-accepted container (MKV)
+proven to produce no new cache file and no `ffprobe`/`ffmpeg` invocation; at least three unaccepted
+containers (AVI, FLV, and ASF or Ogg) each proven to resolve to a different path that sniffs back as
+Matroska with the source's own codecs intact (a true stream copy); a case `lumen-exec` genuinely
+refuses (Ogg/Theora, since Theora is not in the native profile's video decode table at all) proven to
+fall back cleanly, with a real headless `lumen test` run still playing it via mpv's own native decode;
+a real HDR10 fixture proving the ffprobe-based `MediaSource` builder's defaulted color info never
+turns a container-only remux into a spuriously-claimed transcode requirement; a dry-run regression
+test confirming `--dry-run` output is byte-for-byte unchanged, with the cache directory left empty;
+a cache-reuse test confirming a second `resolve_playable` call on the same fixture never re-invokes
+`ffmpeg`; a full real end-to-end run through the actual `lumen` binary (`lumen test` against an
+AVI fixture, headless, `--json`) confirming the report describes a Matroska-wrapped file whose codecs
+match the AVI source — proof that preflight, remux, and mpv actually-playing-the-remuxed-file all work
+together, not just at the unit level; two fixtures built with ordinary (non-`ultrafast`,
+B-frames-present, confirmed via `ffprobe`) encoder settings proving the documented AVI/ASF B-frame
+limitation above falls back cleanly rather than ever producing a corrupt remux; and two real `lumen
+test` processes launched concurrently against the same source file and the same shared cache
+directory, repeated across several rounds, proving the cache never ends up holding a corrupted or
+half-written file no matter how their `ffmpeg` spawns interleave.
+
+---
+
+## Why these five and not others
 
 Each engine above extends code that already exists and is already tested, rather than opening a new
 front. None require an account, a cloud service, or new infrastructure — consistent with the
@@ -429,6 +548,8 @@ project's stated LAN-first, offline-primary posture. Each closes a gap that was 
 actual source, not by extrapolating from the aspirational roadmap: a `library_version` nothing drove
 (now driven by a manual rescan trigger — see §A's own update note for exactly how much of the section
 that does and does not close), two fully-built crates nothing depends on, a fidelity model with no
-feedback loop, and a headless server with no way to ask it how it's doing. That is the bar for "engineering-grade" this document
-tries to hold itself to — a precise, named gap in real code, a design that reuses this codebase's own
-established patterns, and an explicit test strategy, for every item.
+feedback loop, a headless server with no way to ask it how it's doing, and — §E, the newest of the
+five — a decision ladder whose own output nothing ever acted on. That is the bar for
+"engineering-grade" this document tries to hold itself to — a precise, named gap in real code, a
+design that reuses this codebase's own established patterns, and an explicit test strategy, for every
+item.

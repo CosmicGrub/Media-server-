@@ -85,10 +85,11 @@ That last one is the argument for the whole approach: it was found by
 `lumen-segment` (HLS playlist/segment planning), `lumen-discovery` (SSDP/DLNA), and `lumen-play`
 itself (the CLI player, library scanner, and `lumen serve` remote-control/DLNA server) were all
 added after, closing out a 16-item codec/transcode/remux audit backlog in full. `lumen-play`
-exercises `lumen-index`, `lumen-segment`, and `lumen-discovery`, but **not** `lumen-exec`:
-`lumen-exec` is not in `lumen-play`'s dependency graph, and nothing in the shipped `lumen` binary
-calls it — see `lumen-exec/src/lib.rs`'s module doc for the current state of that gap. See each
-crate's own source for its current test count rather than trusting a number here to stay current.
+exercises `lumen-index`, `lumen-segment`, `lumen-discovery`, and, as of `docs/15` §E, `lumen-exec` —
+but only for local `lumen play`/`lumen test` preflight's container-remux tier; remote `Play` dispatch,
+`/stream/`, and HLS/DASH delivery still call none of it — see `lumen-exec/src/lib.rs`'s module doc and
+`docs/15` §E for the current, precise shape of that gap. See each crate's own source for its current
+test count rather than trusting a number here to stay current.
 
 What `lumen-probe` answers, all without FFmpeg:
 

@@ -382,6 +382,7 @@ dependencies = [
  "interprocess",
  "lumen-caps",
  "lumen-discovery",
+ "lumen-exec",
  "lumen-identity",
  "lumen-index",
  "lumen-match",

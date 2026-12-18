@@ -303,13 +303,17 @@ pub fn mpv_args(ipc_path: &str, opts: &PlayOptions) -> Vec<String> {
 ///
 /// A file per line, in the order chosen. Passing thousands of paths as arguments would exceed the
 /// command-line limit on every platform, and the file is also a record of what the run covered.
-pub fn write_playlist(dir: &Path, files: &[&ScannedFile]) -> std::io::Result<PathBuf> {
+///
+/// Takes the paths mpv should actually open, not `ScannedFile`s directly: `run()`'s local
+/// container-remux preflight (`preflight::resolve_playable`) may resolve a `ScannedFile`'s own path
+/// to a different, remuxed cache file, and this is the one place that distinction must not be lost.
+pub fn write_playlist(dir: &Path, paths: &[PathBuf]) -> std::io::Result<PathBuf> {
     let path = dir.join(format!("lumen-playlist-{}.txt", std::process::id()));
     let mut text = String::new();
-    for f in files {
+    for p in paths {
         // mpv reads this as UTF-8, one path per line. A path containing a newline cannot be
         // represented and is skipped rather than corrupting every following entry.
-        let p = f.path.to_string_lossy();
+        let p = p.to_string_lossy();
         if p.contains('\n') || p.contains('\r') {
             continue;
         }
@@ -346,7 +350,26 @@ pub fn run(
     }
 
     let tmp = std::env::temp_dir();
-    let playlist = write_playlist(&tmp, &files).map_err(|e| format!("playlist: {e}"))?;
+
+    // The path mpv is actually told to open for each file: the original `ScannedFile` path, unless
+    // the local container-remux preflight produced a cache file that Direct Plays against the
+    // native reference profile instead (`preflight::resolve_playable`). Never run during
+    // `--dry-run`, which must stay exactly as side-effect-free as its own doc comment promises: no
+    // `ffprobe`/`ffmpeg` process is ever spawned, no cache-dir file is ever written, and the
+    // playlist printed below still names the ORIGINAL file paths.
+    let playable_paths: Vec<PathBuf> = if opts.dry_run {
+        files.iter().map(|f| f.path.clone()).collect()
+    } else {
+        let cache_dir = tmp.join("lumen-remux-cache");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        // Once per invocation, before any file is resolved -- never once per file, which would
+        // repeat the same directory scan for no benefit on a large library. See its own doc comment
+        // for what this cleans up and why it can never touch a real remux still in progress.
+        crate::preflight::sweep_stale_temp_files(&cache_dir);
+        files.iter().map(|f| crate::preflight::resolve_playable(f, &cache_dir)).collect()
+    };
+
+    let playlist = write_playlist(&tmp, &playable_paths).map_err(|e| format!("playlist: {e}"))?;
     let ipc_path = ipc::default_ipc_path("play");
     let _ = std::fs::remove_file(&ipc_path);
     let args = mpv_args(&ipc_path, opts);
@@ -400,9 +423,16 @@ pub fn run(
     };
 
     let total = files.len();
-    // Path -> our index, for the one case where an entry id is unavailable.
-    let by_path: std::collections::HashMap<String, usize> =
-        files.iter().enumerate().map(|(i, f)| (f.path.to_string_lossy().into_owned(), i)).collect();
+    // Path -> our index, for the one case where an entry id is unavailable. Keyed by the path mpv
+    // was actually handed (`playable_paths`), not each file's original `ScannedFile` path: mpv's own
+    // `path` property and the `playlist` property's `filename` both report the path it opened, which
+    // is the resolved (possibly remuxed) one, and keying this by the original path instead would put
+    // every file after the first remux in this run under the wrong index.
+    let by_path: std::collections::HashMap<String, usize> = playable_paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.to_string_lossy().into_owned(), i))
+        .collect();
 
     // Entry id -> our index. This is the authoritative mapping: `playlist_entry_id` rides on the
     // `start-file` and `end-file` events themselves, so it cannot race the way a property read can.
@@ -824,9 +854,9 @@ mod tests {
     fn a_playlist_is_written_one_path_per_line_in_order() {
         let dir = std::env::temp_dir().join(format!("lumen-pl-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let a = ScannedFile { path: PathBuf::from("/m/b.mkv"), ..dummy_file() };
-        let b = ScannedFile { path: PathBuf::from("/m/a.mkv"), ..dummy_file() };
-        let p = write_playlist(&dir, &[&a, &b]).unwrap();
+        let a = PathBuf::from("/m/b.mkv");
+        let b = PathBuf::from("/m/a.mkv");
+        let p = write_playlist(&dir, &[a, b]).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
         assert_eq!(
             text.lines().collect::<Vec<_>>(),
@@ -842,9 +872,9 @@ mod tests {
         // every following entry a nonexistent file.
         let dir = std::env::temp_dir().join(format!("lumen-pl-nl-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let bad = ScannedFile { path: PathBuf::from("/m/we\nird.mkv"), ..dummy_file() };
-        let good = ScannedFile { path: PathBuf::from("/m/fine.mkv"), ..dummy_file() };
-        let p = write_playlist(&dir, &[&bad, &good]).unwrap();
+        let bad = PathBuf::from("/m/we\nird.mkv");
+        let good = PathBuf::from("/m/fine.mkv");
+        let p = write_playlist(&dir, &[bad, good]).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
         assert_eq!(text.lines().collect::<Vec<_>>(), vec!["/m/fine.mkv"]);
         let _ = std::fs::remove_dir_all(&dir);
