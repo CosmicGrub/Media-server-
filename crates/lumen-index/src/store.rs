@@ -37,6 +37,19 @@ pub struct Verified {
     pub at_unix_secs: u64,
 }
 
+/// A saved playback position for this file -- `docs/15` §A's watch-state slice.
+///
+/// Keyed on the record's own path at write time (always current -- a session only ever saves a
+/// position for a file it just played, at whatever path it played it from), but read back *through*
+/// a path that may since have moved: see [`IndexRecord::resume`]'s own doc comment for the
+/// carry-forward rule that is the whole point of storing this here rather than, say, a flat file
+/// keyed by path directly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Resume {
+    pub seconds: f64,
+    pub updated_at_unix_secs: u64,
+}
+
 /// One file's persisted record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexRecord {
@@ -47,10 +60,16 @@ pub struct IndexRecord {
     /// position or watch history keyed by content identity must survive a temporarily unavailable
     /// mount, not silently orphan the moment a network share hiccups.
     ///
-    /// A path reappearing exactly where a tombstoned record left off is treated as a fresh discovery
-    /// rather than a silent revival: resurrecting a possibly years-stale title/sketch without
-    /// re-probing would be the same kind of quiet, unverified claim `verify_duplicate_group` exists
-    /// to refuse to make about duplicate files.
+    /// A tombstoned record's own path is excluded from `Index::reindex`'s ordinary unchanged/modified
+    /// fast path (`known_here`, in that function) -- resurrecting whatever title/sketch it last held
+    /// without a fresh probe would be the same kind of quiet, unverified claim `verify_duplicate_group`
+    /// exists to refuse to make about duplicate files. But its *sketch* still competes as a
+    /// move-candidate source on equal footing with a record that merely vanished this pass: if a
+    /// freshly re-probed file's content sketch matches it -- whether that happens at the exact path
+    /// it was tombstoned at, or anywhere else -- `reindex` reports `Moved`, not `New`, and the
+    /// `resume` field below carries forward through its own carry-forward rule. A temporarily
+    /// unavailable mount reappearing is exactly this case: the file is always re-probed fresh either
+    /// way, but its watch history does not pay for an outage it had no part in.
     pub tombstoned: bool,
     /// The last whole-file digest [`Index::verify`] confirmed for this record, and when. `None`
     /// means never verified -- a fresh record from `reindex` always starts here, deliberately: a
@@ -63,29 +82,49 @@ pub struct IndexRecord {
     /// confirms the same old digest again (a transient read is the honest read of that outcome) or
     /// `reindex` sees the file actually change, which starts verification over from a clean baseline.
     pub mismatch_pending: bool,
+    /// Where playback last left off, if anywhere -- `docs/15` §A's watch-state slice.
+    ///
+    /// Carry-forward policy is **deliberately different** from `last_verified`/`mismatch_pending`
+    /// above: those reset on a `Moved` verdict (see `Index::reindex`'s own `Moved` arm) because a
+    /// sketch match is "almost certainly", not "certainly", the same bytes, and a false "confirmed
+    /// good" integrity claim on an unearned match is a real, silent-corruption-shaped cost. A resume
+    /// position is not that kind of claim. Losing it on every reorganised folder would defeat the
+    /// entire reason `lumen-identity` exists in the first place -- "I moved my files and lost all my
+    /// watch state" is the exact complaint its own doc comment names -- and the failure mode of a
+    /// wrong carry-forward here is a person pressing resume and landing at an unexpected timestamp in
+    /// a file that is not quite what they moved, which is instantly obvious and trivially recovered
+    /// from (seek to zero), not a silent one. So `resume` carries forward on `Unchanged` **and**
+    /// `Moved`, and resets only on `New`/`Modified` -- a path whose bytes are now something this
+    /// content was never confirmed to be.
+    pub resume: Option<Resume>,
 }
 
 impl IndexRecord {
     /// The merged metadata bundle for this file, computed fresh on every call rather than cached.
     ///
-    /// The only input today is the filename parse -- cheap, pure, and therefore safe to recompute on
-    /// read, which means the bundle can never drift out of sync with the record that produced it.
-    /// This is also the one line in the whole crate that actually calls `lumen_meta::merge_fragments`
-    /// -- the moment `lumen-meta` stops being a crate nothing depends on.
-    pub fn bundle(&self) -> MetadataBundle {
-        let mut fragment = MetadataFragment::new(Source::Derived).with(
+    /// The filename-parse fragment is always built; `sidecar` is an additional fragment the caller
+    /// already read and parsed (an `.nfo`'s [`Source::LocalSidecar`], typically) to merge alongside
+    /// it. `lumen-index` stays free of file I/O either way -- it is `lumen-play`'s job to find and
+    /// read a sidecar file and hand the already-parsed fragment in here, the same division that keeps
+    /// `scan::classify` (not this crate) touching bytes on disk. Both fragments are pure and cheap, so
+    /// the result is safe to recompute on every read rather than cache, and can never drift out of
+    /// sync with the record that produced it. This is also the one line in the whole crate that
+    /// actually calls `lumen_meta::merge_fragments` -- the moment `lumen-meta` stops being a crate
+    /// nothing depends on.
+    pub fn bundle(&self, sidecar: Option<&MetadataFragment>) -> MetadataBundle {
+        let mut derived = MetadataFragment::new(Source::Derived).with(
             FieldGroup::Titles,
             "title",
             self.probe.title.clone(),
         );
         if let Some(year) = self.probe.year {
-            fragment = fragment.with(FieldGroup::ReleaseDates, "year", year.to_string());
+            derived = derived.with(FieldGroup::ReleaseDates, "year", year.to_string());
         }
-        merge_fragments(
-            &MetadataBundle::default(),
-            std::slice::from_ref(&fragment),
-            &ProviderRanking::default(),
-        )
+        let fragments: Vec<MetadataFragment> = match sidecar {
+            Some(sidecar) => vec![derived, sidecar.clone()],
+            None => vec![derived],
+        };
+        merge_fragments(&MetadataBundle::default(), &fragments, &ProviderRanking::default())
     }
 }
 
@@ -169,6 +208,21 @@ impl Index {
         self.by_path.get(path).filter(|r| !r.tombstoned)
     }
 
+    /// Save (or clear, with `None`) a resume position for the live record at `path` -- the write
+    /// side of `docs/15` §A's watch-state slice. `false` if no live record exists at `path`, meaning
+    /// nothing was changed; a caller with a freshly-reconciled `Index` in hand (every `play` session
+    /// that uses `--index` reindexes before playing at all) should never actually see that happen for
+    /// a path it just played from, but a stale in-memory `Index` handed to this long after its last
+    /// `reindex` is not a contract violation this needs to panic over either.
+    pub fn set_resume(&mut self, path: &Path, resume: Option<Resume>) -> bool {
+        let Some(record) = self.by_path.get_mut(path) else { return false };
+        if record.tombstoned {
+            return false;
+        }
+        record.resume = resume;
+        true
+    }
+
     /// Live (non-tombstoned) records only -- what a library listing shows.
     pub fn iter(&self) -> impl Iterator<Item = &IndexRecord> {
         self.by_path.values().filter(|r| !r.tombstoned)
@@ -212,13 +266,18 @@ impl Index {
         let mut report = ReindexReport::default();
         let observed_set: BTreeSet<&PathBuf> = observed.iter().collect();
 
-        // Candidate move sources: live records whose path was NOT observed this pass. A record whose
+        // Candidate move sources: a live record whose path was NOT observed this pass, or *any*
+        // tombstoned record regardless of whether its old path was observed. A live record whose
         // path *is* observed can never be a move source for a *different* observed path -- it is
-        // either unchanged or itself being re-probed as Modified at the same path.
+        // either unchanged or itself being re-probed as Modified at the same path, via `known_here`
+        // below. A tombstoned record has no such claim on its own path -- `known_here` excludes it on
+        // purpose (see its own doc comment) -- so its path reappearing in `observed` is exactly the
+        // revival this pool exists to catch, not a reason to exclude it the way a live record's
+        // would be.
         let mut missing_by_sketch: BTreeMap<ContentSketch, PathBuf> = self
             .by_path
             .iter()
-            .filter(|(p, r)| !r.tombstoned && !observed_set.contains(p))
+            .filter(|(p, r)| r.tombstoned || !observed_set.contains(p))
             .filter_map(|(p, r)| r.probe.sketch.map(|s| (s, p.clone())))
             .collect();
         let mut claimed_by_move: BTreeSet<PathBuf> = BTreeSet::new();
@@ -277,6 +336,10 @@ impl Index {
                     // here, not with `Unchanged`: see the `Moved` arm below for why a sketch match
                     // alone is not strong enough evidence to carry a "confirmed good" claim forward.
                     let mut carried: Option<(Option<Verified>, bool)> = None;
+                    // Unlike `carried` above, this follows a *different* rule -- see `IndexRecord::
+                    // resume`'s own doc comment for why a resume position carries forward across a
+                    // `Moved` verdict when verification history deliberately does not.
+                    let mut resume_carried: Option<Resume> = None;
 
                     match verdict {
                         ScanVerdict::Unchanged => {
@@ -293,6 +356,7 @@ impl Index {
                             // "unreachable" other than leaving the arm dead until it is not.
                             report.unchanged += 1;
                             carried = known_here.map(|r| (r.last_verified, r.mismatch_pending));
+                            resume_carried = known_here.and_then(|r| r.resume);
                         }
                         ScanVerdict::Modified => report.modified += 1,
                         ScanVerdict::New => report.new += 1,
@@ -313,6 +377,11 @@ impl Index {
                             // only once, in exchange for never propagating a claim this pass never
                             // actually earned.
                             if let Some(old_path) = missing_by_sketch.remove(&from_sketch) {
+                                // A resume position is not the "confirmed good against these exact
+                                // bytes" claim verification history is -- see `IndexRecord::resume`'s
+                                // doc comment for why it is allowed to survive a sketch-only match
+                                // when `last_verified`/`mismatch_pending` deliberately do not.
+                                resume_carried = self.by_path.get(&old_path).and_then(|r| r.resume);
                                 claimed_by_move.insert(old_path);
                             }
                         }
@@ -327,6 +396,7 @@ impl Index {
                             tombstoned: false,
                             last_verified,
                             mismatch_pending,
+                            resume: resume_carried,
                         },
                     );
                 }
@@ -824,6 +894,63 @@ mod tests {
     }
 
     #[test]
+    fn a_tombstoned_files_resume_position_survives_it_reappearing_at_its_own_old_path() {
+        // The sibling of `a_resume_position_survives_a_move_unlike_verification_history` above, for
+        // the case `docs/15`'s own tombstone design promise names explicitly: a temporarily
+        // unavailable mount, not a deliberate reorganisation. The file vanishes (tombstoned, not
+        // deleted), then reappears with byte-for-byte identical content at the exact same path it
+        // was tombstoned at -- still always re-probed fresh (never a silent, unprobed resurrection,
+        // per `IndexRecord::tombstoned`'s own doc comment), but a sketch match against its own
+        // tombstoned history must still be reported as `Moved`, not `New`, so the resume position
+        // the sibling test above protects for a *different* path is not quietly lost just because
+        // this one happens to be the same path.
+        let dir = tmp_dir("tombstone-revive-same-path");
+        let path = write_file(&dir, "a.mkv", b"identical bytes throughout");
+
+        let mut idx = Index::default();
+        idx.reindex(std::slice::from_ref(&path), |p, _fp| {
+            Some(rec(p.to_str().unwrap(), "A Movie", 42))
+        })
+        .unwrap();
+        idx.set_resume(&path, Some(Resume { seconds: 777.0, updated_at_unix_secs: 500 }));
+
+        // The mount drops out: the file vanishes without the bytes ever actually changing.
+        std::fs::remove_file(&path).unwrap();
+        let tombstoning = idx.reindex(&[], |_p, _fp| unreachable!()).unwrap();
+        assert_eq!(tombstoning.tombstoned, 1);
+        assert!(idx.get(&path).is_none(), "a tombstoned record is not part of the live listing");
+
+        // The mount comes back: the exact same bytes reappear at the exact same path. Still probed
+        // fresh (the closure below is real, not `unreachable!()`, unlike the vanish-check above) --
+        // this is not a shortcut around re-probing, just a correct verdict once it has happened.
+        std::fs::write(&path, b"identical bytes throughout").unwrap();
+        let report = idx
+            .reindex(std::slice::from_ref(&path), |p, _fp| {
+                Some(rec(p.to_str().unwrap(), "A Movie", 42))
+            })
+            .unwrap();
+
+        assert_eq!(
+            report.moved, 1,
+            "a matching sketch at the revived path must be Moved, not New, or the resume check \
+             below would pass for the wrong reason (there being no record at all to carry it)"
+        );
+        assert_eq!(report.new, 0);
+        assert_eq!(
+            idx.get(&path).unwrap().resume,
+            Some(Resume { seconds: 777.0, updated_at_unix_secs: 500 }),
+            "a resume position must survive a temporarily unavailable mount, exactly as \
+             `IndexRecord::tombstoned`'s own doc comment (and docs/15) promise"
+        );
+        assert!(
+            idx.get(&path).unwrap().last_verified.is_none(),
+            "verification history still resets on any sketch-based match, same as an ordinary move"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn a_probe_that_returns_none_keeps_the_prior_record_and_is_retried_next_time() {
         let dir = tmp_dir("failprobe");
         let path = write_file(&dir, "a.mkv", b"original");
@@ -873,6 +1000,142 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    // ---------------------------------------------------------------------------------------
+    // resume -- `docs/15` §A's watch-state slice
+    // ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn a_resume_position_carries_forward_across_an_unchanged_verdict() {
+        let dir = tmp_dir("resume-unchanged");
+        let path = write_file(&dir, "a.mkv", b"movie bytes");
+
+        let mut idx = Index::default();
+        idx.reindex(std::slice::from_ref(&path), |p, _fp| {
+            Some(rec(p.to_str().unwrap(), "A Movie", 1))
+        })
+        .unwrap();
+        assert!(
+            idx.set_resume(&path, Some(Resume { seconds: 600.0, updated_at_unix_secs: 1_000 }))
+        );
+
+        // A second, untouched pass must not disturb the saved position.
+        idx.reindex(std::slice::from_ref(&path), |_p, _fp| unreachable!("unchanged, never probed"))
+            .unwrap();
+
+        assert_eq!(
+            idx.get(&path).unwrap().resume,
+            Some(Resume { seconds: 600.0, updated_at_unix_secs: 1_000 })
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_resume_position_survives_a_move_unlike_verification_history() {
+        // The deliberate divergence from `last_verified`/`mismatch_pending` (see `IndexRecord::
+        // resume`'s own doc comment): losing a resume position on every reorganised folder would
+        // defeat the entire reason `lumen-identity`'s move-survival exists in the first place.
+        let dir = tmp_dir("resume-moved");
+        let old_path = write_file(&dir, "old-name.mkv", b"identical bytes, new home");
+
+        let mut idx = Index::default();
+        idx.reindex(std::slice::from_ref(&old_path), |p, _fp| {
+            Some(rec(p.to_str().unwrap(), "A Movie", 42))
+        })
+        .unwrap();
+        idx.set_resume(&old_path, Some(Resume { seconds: 1_800.0, updated_at_unix_secs: 500 }));
+
+        std::fs::rename(&old_path, dir.join("new-name.mkv")).unwrap();
+        let new_path = dir.join("new-name.mkv");
+        let report = idx
+            .reindex(std::slice::from_ref(&new_path), |p, _fp| {
+                Some(rec(p.to_str().unwrap(), "A Movie", 42))
+            })
+            .unwrap();
+
+        assert_eq!(report.moved, 1);
+        assert_eq!(
+            idx.get(&new_path).unwrap().resume,
+            Some(Resume { seconds: 1_800.0, updated_at_unix_secs: 500 }),
+            "a resume position must survive a move, even though verification history does not"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_resume_position_resets_on_a_genuine_modification() {
+        // Unlike a move, a `Modified` verdict means the bytes *at this exact path* are different from
+        // what was last confirmed there -- there is no honest basis left to assume the old resume
+        // position still means anything against whatever is there now.
+        let dir = tmp_dir("resume-modified");
+        let path = write_file(&dir, "a.mkv", b"original");
+
+        let mut idx = Index::default();
+        idx.reindex(std::slice::from_ref(&path), |p, _fp| {
+            Some(rec(p.to_str().unwrap(), "Original", 1))
+        })
+        .unwrap();
+        idx.set_resume(&path, Some(Resume { seconds: 300.0, updated_at_unix_secs: 1 }));
+
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(&path, b"a rather different, longer set of bytes").unwrap();
+        idx.reindex(std::slice::from_ref(&path), |p, _fp| {
+            Some(rec(p.to_str().unwrap(), "Updated", 2))
+        })
+        .unwrap();
+
+        assert!(idx.get(&path).unwrap().resume.is_none(), "a real modification must clear it");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn set_resume_clears_a_position_when_given_none() {
+        let dir = tmp_dir("resume-clear");
+        let path = write_file(&dir, "a.mkv", b"bytes");
+
+        let mut idx = Index::default();
+        idx.reindex(std::slice::from_ref(&path), |p, _fp| {
+            Some(rec(p.to_str().unwrap(), "A Movie", 1))
+        })
+        .unwrap();
+        idx.set_resume(&path, Some(Resume { seconds: 60.0, updated_at_unix_secs: 1 }));
+        assert!(idx.get(&path).unwrap().resume.is_some());
+
+        assert!(idx.set_resume(&path, None));
+        assert!(idx.get(&path).unwrap().resume.is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn set_resume_on_an_unknown_or_tombstoned_path_changes_nothing_and_says_so() {
+        let dir = tmp_dir("resume-unknown");
+        let path = write_file(&dir, "a.mkv", b"bytes");
+
+        let mut idx = Index::default();
+        assert!(
+            !idx.set_resume(&path, Some(Resume { seconds: 1.0, updated_at_unix_secs: 1 })),
+            "nothing is indexed yet"
+        );
+
+        idx.reindex(std::slice::from_ref(&path), |p, _fp| {
+            Some(rec(p.to_str().unwrap(), "A Movie", 1))
+        })
+        .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        idx.reindex(&[], |_p, _fp| unreachable!()).unwrap();
+        assert!(idx.get(&path).is_none(), "now tombstoned");
+
+        assert!(
+            !idx.set_resume(&path, Some(Resume { seconds: 1.0, updated_at_unix_secs: 1 })),
+            "a tombstoned record is not something playback should ever be resuming"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn bundle_actually_calls_lumen_meta_merge_fragments() {
         let record = IndexRecord {
@@ -887,10 +1150,71 @@ mod tests {
             tombstoned: false,
             last_verified: None,
             mismatch_pending: false,
+            resume: None,
         };
-        let bundle = record.bundle();
+        let bundle = record.bundle(None);
         assert_eq!(bundle.value(FieldGroup::Titles, "title"), Some("A Movie"));
         assert_eq!(bundle.value(FieldGroup::ReleaseDates, "year"), Some("2020"));
+    }
+
+    #[test]
+    fn bundle_with_a_sidecar_lets_the_nfo_title_outrank_the_filename_parse() {
+        // docs/14 §1.2: a local sidecar outranks everything below an explicit field lock, including
+        // the filename-derived `Source::Derived` fragment `bundle` always builds for itself.
+        let record = IndexRecord {
+            path: PathBuf::from("/lib/a.mkv"),
+            fingerprint: FsFingerprint { device_id: 0, inode: 0, size: 0, mtime_ns: 0 },
+            probe: ProbeResult {
+                title: "a.mkv".into(),
+                year: None,
+                sketch: None,
+                needs_review: None,
+            },
+            tombstoned: false,
+            last_verified: None,
+            mismatch_pending: false,
+            resume: None,
+        };
+        let sidecar = MetadataFragment::new(Source::LocalSidecar)
+            .with(FieldGroup::Titles, "title", "A Movie (Director's Cut)")
+            .with(FieldGroup::ReleaseDates, "year", "2020");
+
+        let bundle = record.bundle(Some(&sidecar));
+        assert_eq!(bundle.value(FieldGroup::Titles, "title"), Some("A Movie (Director's Cut)"));
+        assert_eq!(bundle.value(FieldGroup::ReleaseDates, "year"), Some("2020"));
+    }
+
+    #[test]
+    fn bundle_with_a_sidecar_still_fills_gaps_the_sidecar_left_empty() {
+        // The filename parse's own year must survive when the sidecar simply never mentioned one --
+        // merging two fragments must not make either of them worse than having just the one.
+        let record = IndexRecord {
+            path: PathBuf::from("/lib/a.mkv"),
+            fingerprint: FsFingerprint { device_id: 0, inode: 0, size: 0, mtime_ns: 0 },
+            probe: ProbeResult {
+                title: "a.mkv".into(),
+                year: Some(2020),
+                sketch: None,
+                needs_review: None,
+            },
+            tombstoned: false,
+            last_verified: None,
+            mismatch_pending: false,
+            resume: None,
+        };
+        let sidecar = MetadataFragment::new(Source::LocalSidecar).with(
+            FieldGroup::Titles,
+            "title",
+            "A Movie",
+        );
+
+        let bundle = record.bundle(Some(&sidecar));
+        assert_eq!(bundle.value(FieldGroup::Titles, "title"), Some("A Movie"));
+        assert_eq!(
+            bundle.value(FieldGroup::ReleaseDates, "year"),
+            Some("2020"),
+            "the derived fragment's year must still come through"
+        );
     }
 
     // ---------------------------------------------------------------------------------------
@@ -917,6 +1241,7 @@ mod tests {
                     tombstoned: false,
                     last_verified: None,
                     mismatch_pending: false,
+                    resume: None,
                 });
             }
             idx
@@ -1011,6 +1336,7 @@ mod tests {
                 tombstoned: false,
                 last_verified: Some(Verified { digest: digest(9), at_unix_secs: 0 }),
                 mismatch_pending: false,
+                resume: None,
             });
             idx.insert_loaded(IndexRecord {
                 path: PathBuf::from("/flagged.mkv"),
@@ -1024,6 +1350,7 @@ mod tests {
                 tombstoned: false,
                 last_verified: Some(Verified { digest: digest(9), at_unix_secs: 0 }),
                 mismatch_pending: false,
+                resume: None,
             });
             idx.insert_loaded(IndexRecord {
                 path: PathBuf::from("/never.mkv"),
@@ -1037,6 +1364,7 @@ mod tests {
                 tombstoned: false,
                 last_verified: None,
                 mismatch_pending: false,
+                resume: None,
             });
             idx.insert_loaded(IndexRecord {
                 path: PathBuf::from("/mismatched.mkv"),
@@ -1050,6 +1378,7 @@ mod tests {
                 tombstoned: false,
                 last_verified: Some(Verified { digest: digest(9), at_unix_secs: 0 }),
                 mismatch_pending: true,
+                resume: None,
             });
 
             // Budget for exactly one 100-byte file per call -- forces the selection to prove its
@@ -1271,6 +1600,7 @@ mod tests {
                     tombstoned: false,
                     last_verified: None,
                     mismatch_pending: false,
+                    resume: None,
                 });
             }
             // A same-tier (routine) small file that would fit the budget on its own, but only
@@ -1287,6 +1617,7 @@ mod tests {
                 tombstoned: false,
                 last_verified: Some(Verified { digest: digest(9), at_unix_secs: 0 }),
                 mismatch_pending: false,
+                resume: None,
             });
 
             // Budget fits the first 900-byte entry alone, nothing more.

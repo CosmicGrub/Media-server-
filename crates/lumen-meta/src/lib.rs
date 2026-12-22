@@ -15,12 +15,14 @@
 pub mod artwork;
 pub mod language;
 pub mod merge;
+pub mod nfo;
 
 pub use artwork::{ArtworkKind, ArtworkRef, select_artwork};
 pub use language::{LangTag, resolve_language};
 pub use merge::{
     Field, FieldKey, MetadataBundle, MetadataFragment, ProviderRanking, Source, merge_fragments,
 };
+pub use nfo::parse_nfo;
 
 /// What a provider can supply, declared in its plugin manifest so the host can route queries without
 /// calling every provider for everything.

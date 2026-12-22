@@ -44,4 +44,4 @@ mod store;
 
 pub use fingerprint::fs_fingerprint;
 pub use persist::{load, save};
-pub use store::{Index, IndexRecord, ProbeResult, ReindexReport, Verified, VerifyReport};
+pub use store::{Index, IndexRecord, ProbeResult, ReindexReport, Resume, Verified, VerifyReport};

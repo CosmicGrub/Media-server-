@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use lumen_identity::{ContentSketch, FileDigest, FsFingerprint};
 
-use crate::store::{Index, IndexRecord, ProbeResult, Verified};
+use crate::store::{Index, IndexRecord, ProbeResult, Resume, Verified};
 
 const HEADER: &str = "LUMEN-INDEX v1";
 
@@ -84,18 +84,21 @@ fn read_field(s: &str) -> String {
     }
 }
 
-/// Field count for the original format (before `last_verified`/`mismatch_pending` existed) and for
-/// the current one. [`line_to_record`] accepts either, so an index file written by an older build
-/// keeps loading rather than being silently discarded the moment this format grew two columns.
+/// Field counts for the three formats this file has gone through. [`line_to_record`] accepts all
+/// three, so an index file written by an older build keeps loading rather than being silently
+/// discarded the moment this format grows more columns.
 const FIELDS_V1: usize = 10;
-const FIELDS_CURRENT: usize = 13;
+/// The original format plus `last_verified`/`mismatch_pending`.
+const FIELDS_V2: usize = 13;
+/// `FIELDS_V2` plus a saved resume position (`docs/15` §A's watch-state slice).
+const FIELDS_CURRENT: usize = 15;
 
 fn record_to_line(r: &IndexRecord) -> String {
     let fp = r.fingerprint;
     let mut line = String::new();
     let _ = write!(
         line,
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         field_or_dash(&r.path.to_string_lossy()),
         fp.device_id,
         fp.inode,
@@ -109,6 +112,11 @@ fn record_to_line(r: &IndexRecord) -> String {
         r.last_verified.map_or_else(|| "-".to_string(), |v| v.digest.to_hex()),
         r.last_verified.map_or_else(|| "-".to_string(), |v| v.at_unix_secs.to_string()),
         u8::from(r.mismatch_pending),
+        // `f64`'s `Display` round-trips exactly through `f64::from_str` for every finite value --
+        // Rust's own float formatting guarantee -- so this needs no hex/bit-pattern encoding the way
+        // `ContentSketch`/`FileDigest` do; a resume position is never `NaN`/`inf` to begin with.
+        r.resume.map_or_else(|| "-".to_string(), |v| v.seconds.to_string()),
+        r.resume.map_or_else(|| "-".to_string(), |v| v.updated_at_unix_secs.to_string()),
     );
     line
 }
@@ -119,17 +127,17 @@ fn record_to_line(r: &IndexRecord) -> String {
 /// per-file error handling). A corrupt line is dropped and rediscovered on the next reindex.
 fn line_to_record(line: &str) -> Option<IndexRecord> {
     // Unbounded, not `splitn(FIELDS_CURRENT, ..)` -- every field a real writer produces has its own
-    // tab characters escaped (see `escape`), so a well-formed line never contains more than 9 or 12
-    // real tabs to begin with. Capping the split at `FIELDS_CURRENT` would silently fold any *extra*
-    // real tabs a corrupted line happened to contain into the final field instead of rejecting it;
-    // an exact length check below catches that case instead. (A line truncated to exactly 9 real
-    // tabs is still indistinguishable from a genuine v1 line either way -- the two formats are
-    // deliberately prefix-compatible -- but that residual case degrades safely: the record is read
-    // back as "never verified", which is both the honest answer for what a truncated line actually
-    // proves and self-corrects on the very next `verify` pass, the highest-priority tier after an
-    // unresolved mismatch.)
+    // tab characters escaped (see `escape`), so a well-formed line never contains more than 9, 12, or
+    // 14 real tabs to begin with. Capping the split at `FIELDS_CURRENT` would silently fold any
+    // *extra* real tabs a corrupted line happened to contain into the final field instead of
+    // rejecting it; an exact length check below catches that case instead. (A line truncated to
+    // exactly 9 or 12 real tabs is still indistinguishable from a genuine older-format line either
+    // way -- the three formats are deliberately prefix-compatible -- but that residual case degrades
+    // safely: the record is read back as "never verified"/"no resume saved", both of which are the
+    // honest answer for what a truncated line actually proves, and the former self-corrects on the
+    // very next `verify` pass, the highest-priority tier after an unresolved mismatch.)
     let f: Vec<&str> = line.split('\t').collect();
-    if f.len() != FIELDS_V1 && f.len() != FIELDS_CURRENT {
+    if f.len() != FIELDS_V1 && f.len() != FIELDS_V2 && f.len() != FIELDS_CURRENT {
         return None;
     }
     let path = PathBuf::from(read_field(f[0]));
@@ -145,7 +153,7 @@ fn line_to_record(line: &str) -> Option<IndexRecord> {
 
     // A v1 line (10 fields, predating verification entirely) has no history to reconstruct --
     // `None`/`false` is not a guess, it is the literal truth for a file nothing has ever verified.
-    let (last_verified, mismatch_pending) = if f.len() == FIELDS_CURRENT {
+    let (last_verified, mismatch_pending) = if f.len() >= FIELDS_V2 {
         let verified = match (f[10], f[11]) {
             ("-", "-") => None,
             (digest_hex, secs) if digest_hex != "-" && secs != "-" => Some(Verified {
@@ -161,6 +169,21 @@ fn line_to_record(line: &str) -> Option<IndexRecord> {
         (None, false)
     };
 
+    // A v1 or v2 line (predating the resume slice entirely) has no saved position -- same reasoning
+    // as the verification columns above: `None` is the literal truth, not a guess.
+    let resume = if f.len() == FIELDS_CURRENT {
+        match (f[13], f[14]) {
+            ("-", "-") => None,
+            (secs, updated) if secs != "-" && updated != "-" => Some(Resume {
+                seconds: secs.parse().ok()?,
+                updated_at_unix_secs: updated.parse().ok()?,
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     Some(IndexRecord {
         path,
         fingerprint: FsFingerprint { device_id, inode, size, mtime_ns },
@@ -168,6 +191,7 @@ fn line_to_record(line: &str) -> Option<IndexRecord> {
         tombstoned,
         last_verified,
         mismatch_pending,
+        resume,
     })
 }
 
@@ -295,6 +319,7 @@ mod tests {
                 at_unix_secs: 1_700_000_000,
             }),
             mismatch_pending: true,
+            resume: Some(Resume { seconds: 1_234.5, updated_at_unix_secs: 1_700_000_500 }),
         });
         index.insert_loaded(IndexRecord {
             path: PathBuf::from("/library/broken\tname\n.mkv"),
@@ -308,6 +333,7 @@ mod tests {
             tombstoned: true,
             last_verified: None,
             mismatch_pending: false,
+            resume: None,
         });
         index.set_version(7);
 
@@ -327,12 +353,17 @@ mod tests {
             Some(Verified { digest: FileDigest(0x00C0_FFEE), at_unix_secs: 1_700_000_000 })
         );
         assert!(a.mismatch_pending);
+        assert_eq!(
+            a.resume,
+            Some(Resume { seconds: 1_234.5, updated_at_unix_secs: 1_700_000_500 })
+        );
 
         let b = loaded.all_including_tombstoned().find(|r| r.tombstoned).unwrap();
         assert_eq!(b.path, PathBuf::from("/library/broken\tname\n.mkv"));
         assert_eq!(b.probe.needs_review.as_deref(), Some("open() failed: permission denied"));
         assert!(b.last_verified.is_none());
         assert!(!b.mismatch_pending);
+        assert!(b.resume.is_none());
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -356,6 +387,31 @@ mod tests {
         assert_eq!(rec.probe.title, "A Movie");
         assert!(rec.last_verified.is_none(), "a v1 line predates verification entirely");
         assert!(!rec.mismatch_pending);
+        assert!(rec.resume.is_none(), "a v1 line predates the resume slice entirely too");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_v2_line_with_no_resume_column_still_loads_with_no_saved_position() {
+        let dir =
+            std::env::temp_dir().join(format!("lumen-index-v2-compat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("library.idx");
+        // Exactly what a build before the resume slice existed would have written -- thirteen
+        // fields, no trailing resume columns.
+        std::fs::write(
+            &db,
+            format!(
+                "{HEADER} 3\n/library/a.mkv\t1\t2\t500\t9\tabc123\tA Movie\t2020\t-\t0\t-\t-\t0\n"
+            ),
+        )
+        .unwrap();
+
+        let loaded = load(&db).unwrap();
+        let rec = loaded.all_including_tombstoned().next().unwrap();
+        assert_eq!(rec.probe.title, "A Movie");
+        assert!(rec.resume.is_none(), "a v2 line predates the resume slice entirely");
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -382,6 +438,7 @@ mod tests {
             tombstoned: false,
             last_verified: None,
             mismatch_pending: false,
+            resume: None,
         });
         save(&db, &index).unwrap();
 

@@ -299,6 +299,7 @@ mod tests {
                 tombstoned: false,
                 last_verified: None,
                 mismatch_pending: false,
+                resume: None,
             });
         }
         idx

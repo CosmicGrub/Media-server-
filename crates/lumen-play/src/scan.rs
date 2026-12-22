@@ -180,6 +180,9 @@ pub struct ScanOptions {
     pub limit: Option<usize>,
     /// Maximum directory depth. `None` for unlimited.
     pub max_depth: Option<usize>,
+    /// Keep only files [`matches_query`] accepts against this. `None` (the default) keeps
+    /// everything, the same as an explicit empty string would.
+    pub search: Option<String>,
 }
 
 // `PartialEq`, for the same reason `ScannedFile` above derives it -- `rescan_library` compares a
@@ -455,11 +458,91 @@ fn read_full<R: std::io::Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Resul
     Ok(filled)
 }
 
+/// Case-insensitive substring match over a file's label and path -- the one definition of "matched"
+/// shared by `--search` (`scan`/`items`/`play`/`test`, via [`apply_options`] and [`scan`]'s own
+/// post-walk filtering) and `remote::server`'s `ClientMessage::Search` dispatch arm, so a CLI search
+/// and a paired-client search agree on what counts as a match rather than drifting into two
+/// independently-maintained definitions of the same idea. Mirrors `dlna.rs`'s own
+/// `SearchCriteria::TitleContains` case. Extended to the path as well as the title -- searching by
+/// folder name ("the office") is exactly as legitimate as searching by parsed title, and the title
+/// alone would miss it. An empty query matches everything, the same "no criteria narrows it"
+/// behaviour `MatchAll` gives DLNA's own browse-shaped search.
+pub(crate) fn matches_query(title: &str, path: &str, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let needle = query.to_ascii_lowercase();
+    title.to_ascii_lowercase().contains(&needle) || path.to_ascii_lowercase().contains(&needle)
+}
+
+/// Keep at most `limit` playable files, leaving every non-playable one (a subtitle, an "Other")
+/// untouched and uncounted -- a limit caps how much gets *played*, not how many sidecar files tag
+/// along with what did. Sets `s.truncated` when it actually had to cut something, so a report can say
+/// so rather than imply the library ends here. Shared by [`scan`]'s own post-walk step and
+/// [`apply_options`]: both apply it at the same point (after sample-skip and `--search`, over an
+/// already-fully-built file list), so there is nothing walk-order-dependent about it to keep separate
+/// the way sample-skip is (see [`apply_options`]'s own doc comment for why *that* one stays inline in
+/// `walk()` rather than being shared here too).
+fn apply_limit(s: &mut Scan, limit: Option<usize>) {
+    let Some(limit) = limit else { return };
+    let mut kept = 0usize;
+    let mut truncated = false;
+    s.files.retain(|f| {
+        if !matches!(f.kind, MediaKind::Video | MediaKind::Audio) {
+            return true;
+        }
+        if kept < limit {
+            kept += 1;
+            true
+        } else {
+            truncated = true;
+            false
+        }
+    });
+    s.truncated = truncated;
+}
+
+/// Apply `opts`'s sample-skip, `--search`, and `--limit` rules to an already-built [`Scan`] -- the
+/// same three post-walk policies [`scan`]'s own `walk`/search-filter/limit-trim apply, but over a
+/// `Scan` built by reconstructing already-known records (`reindex::scan_indexed`) rather than by
+/// walking the filesystem directly, so there is no `walk` call for those rules to live inside this
+/// time.
+///
+/// Deliberately a small, separate function rather than something refactored out of `scan()` itself
+/// and shared for *every* rule: `walk()` applies its own sample-skip inline, file by file, during the
+/// recursive descent, and reshaping that to funnel through a shared post-filter would touch the
+/// internals of a function this crate already has an exhaustive, passing test suite for, for no
+/// benefit beyond avoiding a ~10-line duplicate of one straightforward retain-and-count rule. `--search`
+/// and `--limit` have no such excuse -- both already run as standalone, walk-independent post-filters
+/// in `scan()` too, so they're shared outright: `--search` via [`matches_query`], `--limit` via
+/// [`apply_limit`].
+///
+/// `--search` is applied *before* `--limit`, in both this function and [`scan`]'s own post-walk
+/// block: a limit caps how many *matching* files are kept, not how many files are walked before a
+/// match is even looked for, which is the only reading of "search this many, limited to N" a user
+/// combining both flags could mean.
+pub(crate) fn apply_options(mut s: Scan, opts: &ScanOptions) -> Scan {
+    if !opts.include_samples {
+        let before = s.files.len();
+        s.files.retain(|f| !f.parsed.is_sample);
+        s.skipped_samples += before - s.files.len();
+    }
+    if let Some(query) = &opts.search {
+        s.files.retain(|f| matches_query(&f.label(), &f.path.to_string_lossy(), query));
+    }
+    apply_limit(&mut s, opts.limit);
+    s
+}
+
 /// Walk `roots` and classify everything found.
 ///
 /// A file given directly on the command line is classified whatever it looks like — an explicit
 /// argument is an instruction, not a suggestion, and second-guessing it is how a player ends up
 /// refusing to open something the user can see is there.
+///
+/// `opts.search`, when set, is applied right after the walk and before `opts.limit` -- the same
+/// ordering [`apply_options`] uses for the indexed path, so `--search` plus `--limit` together always
+/// mean "the first N matches", never "search within the first N files found".
 pub fn scan(roots: &[PathBuf], opts: &ScanOptions) -> Scan {
     let mut out = Scan::default();
     for root in roots {
@@ -480,23 +563,11 @@ pub fn scan(roots: &[PathBuf], opts: &ScanOptions) -> Scan {
     // is not defined by any filesystem, and an unstable playlist makes two runs incomparable.
     out.files.sort_by(|a, b| a.path.cmp(&b.path));
 
-    if let Some(limit) = opts.limit {
-        let mut kept = 0usize;
-        let mut truncated = false;
-        out.files.retain(|f| {
-            if !matches!(f.kind, MediaKind::Video | MediaKind::Audio) {
-                return true;
-            }
-            if kept < limit {
-                kept += 1;
-                true
-            } else {
-                truncated = true;
-                false
-            }
-        });
-        out.truncated = truncated;
+    if let Some(query) = &opts.search {
+        out.files.retain(|f| matches_query(&f.label(), &f.path.to_string_lossy(), query));
     }
+
+    apply_limit(&mut out, opts.limit);
     out
 }
 
@@ -1046,6 +1117,84 @@ mod tests {
             scan(std::slice::from_ref(&d.0), &ScanOptions { limit: Some(2), ..Default::default() });
         assert_eq!(s.playable().count(), 2);
         assert!(s.truncated, "a truncated scan must not read as the whole library");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // matches_query -- the predicate shared with `remote::server`'s `ClientMessage::Search`
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn matches_query_matches_the_title_case_insensitively() {
+        assert!(matches_query("Interstellar (2014)", "/movies/x.mkv", "stellar"));
+        assert!(matches_query("Interstellar (2014)", "/movies/x.mkv", "STELLAR"));
+        assert!(!matches_query("Interstellar (2014)", "/movies/x.mkv", "arrival"));
+    }
+
+    #[test]
+    fn matches_query_also_matches_the_path_when_the_title_does_not() {
+        // Searching by folder name -- "the office", say -- is exactly as legitimate as searching by
+        // parsed title, and the title alone would miss it here.
+        assert!(matches_query("S01E01", "/media/The Office/S01E01.mkv", "the office"));
+    }
+
+    #[test]
+    fn matches_query_with_an_empty_query_matches_everything() {
+        assert!(matches_query("Anything", "/a/b.mkv", ""));
+    }
+
+    #[test]
+    fn matches_query_with_no_match_anywhere_matches_nothing() {
+        assert!(!matches_query("Interstellar", "/movies/interstellar.mkv", "arrival"));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // ScanOptions::search -- the `--search` flag's own filtering, via `scan()` and `apply_options`
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn a_search_option_keeps_only_matching_titles() {
+        let d = TempDir::new("search-basic");
+        d.file("Interstellar (2014).mkv", &mkv_bytes());
+        d.file("Arrival (2016).mkv", &mkv_bytes());
+
+        let s = scan(
+            std::slice::from_ref(&d.0),
+            &ScanOptions { search: Some("stellar".into()), ..Default::default() },
+        );
+        assert_eq!(s.playable().count(), 1, "{:?}", s.files);
+        assert_eq!(s.files[0].parsed.title, "Interstellar");
+    }
+
+    #[test]
+    fn a_search_with_no_matches_leaves_an_empty_scan_not_an_error() {
+        let d = TempDir::new("search-no-match");
+        d.file("Interstellar (2014).mkv", &mkv_bytes());
+
+        let s = scan(
+            std::slice::from_ref(&d.0),
+            &ScanOptions { search: Some("nonexistent".into()), ..Default::default() },
+        );
+        assert_eq!(s.playable().count(), 0);
+    }
+
+    #[test]
+    fn a_search_and_limit_together_cap_the_matches_not_the_walk() {
+        // `--limit 1 --search movie` must mean "the first matching file", not "look for a match only
+        // within whatever the walk happened to visit first" -- the two must compose by applying
+        // search before limit, regardless of which file the walk or sort order puts first.
+        let d = TempDir::new("search-and-limit");
+        d.file("Non-Match A.mkv", &mkv_bytes());
+        d.file("Movie One.mkv", &mkv_bytes());
+        d.file("Movie Two.mkv", &mkv_bytes());
+        d.file("Non-Match B.mkv", &mkv_bytes());
+
+        let s = scan(
+            std::slice::from_ref(&d.0),
+            &ScanOptions { search: Some("movie".into()), limit: Some(1), ..Default::default() },
+        );
+        assert_eq!(s.playable().count(), 1, "{:?}", s.files);
+        assert!(s.files[0].parsed.title.starts_with("Movie"), "{:?}", s.files[0]);
+        assert!(s.truncated, "one of two matches was dropped by the limit");
     }
 
     #[test]

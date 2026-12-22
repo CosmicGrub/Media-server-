@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::ipc::{self, Mpv};
-use crate::reindex;
+use crate::reindex::{self, INDEX_LOCK_WAIT};
 use crate::remote::pairing::{self, AttemptLimiter, PairResult, PendingCode, TokenStore};
 use crate::remote::protocol::{
     ClientMessage, HealthReport, LibraryEntry, NowPlaying, PlaybackState, ReplyBody, ServerMessage,
@@ -68,10 +68,13 @@ const MAX_PENDING_LINE_BYTES: usize = 16 * 1024;
 /// How often the driver thread re-reads mpv's own properties to build the next `PlaybackState`.
 const MPV_POLL_INTERVAL: Duration = Duration::from_millis(400);
 
-/// How long [`scan_library_indexed`] waits for the index's cross-process lock before giving up and
-/// falling back to a full scan for this one pass -- see `reindex::try_lock_index_within`'s own doc
-/// comment for why this one caller cannot use `reindex::lock_index`'s plain, unbounded wait.
-const INDEX_LOCK_WAIT: Duration = Duration::from_secs(2);
+// [`INDEX_LOCK_WAIT`], imported above, is how long [`scan_library_indexed`] waits for the index's
+// cross-process lock before giving up and falling back to a full scan for this one pass -- see
+// `reindex::try_lock_index_within`'s own doc comment for why this one caller cannot use
+// `reindex::lock_index`'s plain, unbounded wait. Defined in `reindex.rs`, not here: `scan_indexed`
+// (the one-shot-CLI counterpart to this module's own indexed rescan) needs the identical bound for
+// the identical reason, and two independently-chosen constants for the same wait would be free to
+// silently drift apart from each other over time.
 
 /// The per-property deadline `read_state` gives each of its own polls, deliberately far short of
 /// `ipc::Mpv::command`'s own five-second default. `drive_mpv` is single-threaded: this poll and
@@ -1146,14 +1149,14 @@ fn dispatch(msg: ClientMessage, ctx: &ServerContext, authed: &mut bool) -> Serve
             ServerMessage::Reply { id, result: ReplyBody::Rescan { file_count, library_version } }
         }
         // `docs/15` §A's own sketch of this exact message: a substring search over the library as it
-        // currently stands. See `library_entry_matches_query`'s own doc for what "matched" means.
+        // currently stands. See `scan::matches_query`'s own doc for what "matched" means -- the same
+        // predicate `--search` on `scan`/`items`/`play`/`test` uses, so a paired client and a CLI
+        // invocation agree on what counts as a match.
         ClientMessage::Search { query, .. } => {
             let scan = ctx.library.lock().unwrap();
             let entries = scan
                 .playable()
-                .filter(|f| {
-                    library_entry_matches_query(&f.label(), &f.path.to_string_lossy(), &query)
-                })
+                .filter(|f| scan::matches_query(&f.label(), &f.path.to_string_lossy(), &query))
                 .map(to_library_entry)
                 .collect();
             ServerMessage::Reply { id, result: ReplyBody::SearchResults(entries) }
@@ -1174,23 +1177,6 @@ fn to_library_entry(f: &ScannedFile) -> LibraryEntry {
         // moment the file is actually played, in the next `State` push.
         duration_ms: 0,
     }
-}
-
-/// The pure predicate behind [`ClientMessage::Search`]'s dispatch arm, split out so the matching
-/// logic can be tested without a whole `ServerContext` — the same "test the pure check on its own"
-/// shape `resolve_playable_path`/`contain_within_library` below already use. Mirrors `dlna.rs`'s own
-/// `SearchCriteria::TitleContains` case (`handle_search`'s `ContentDirectory` `Search` action):
-/// a case-insensitive substring match. Extended to the path as well as the title — a remote client
-/// searching "the office" by folder name is exactly as legitimate a search as one by title, and this
-/// protocol's own wire format owes DLNA's criteria grammar nothing beyond the matching idea itself.
-/// An empty query matches everything, the same "no criteria narrows it" behaviour `MatchAll` gives
-/// DLNA's own browse-shaped search.
-fn library_entry_matches_query(title: &str, path: &str, query: &str) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    let needle = query.to_ascii_lowercase();
-    title.to_ascii_lowercase().contains(&needle) || path.to_ascii_lowercase().contains(&needle)
 }
 
 /// Build a fresh `Scan` of `root` -- `scan::scan`'s own full walk-and-classify when `index_db` is
@@ -1295,6 +1281,17 @@ fn scan_library_indexed(
     let mut files: Vec<ScannedFile> = cache_guard.values().cloned().collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
     drop(cache_guard);
+
+    // Applied fresh on every pass, not baked into `cache` at classify time: a `.nfo` sidecar can be
+    // added or edited while this process keeps running, and only re-checking it on every rescan (the
+    // same cost `reindex::scan_indexed`'s own reconstruction loop already pays unconditionally) lets
+    // a later `Rescan` or the filesystem watcher actually pick that edit up, rather than a sidecar
+    // written after a file was first cached being invisible for the rest of this process's lifetime.
+    for f in &mut files {
+        if let Some(record) = index.get(&f.path) {
+            reindex::overlay_sidecar_metadata(f, record);
+        }
+    }
 
     // Best-effort: losing this one pass's save just means the next pass re-probes a little more
     // than it strictly needed to, never wrong or missing data -- the same posture `fallback` above
@@ -1547,38 +1544,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.canonicalize().unwrap()
-    }
-
-    #[test]
-    fn a_search_matches_the_title_case_insensitively() {
-        assert!(library_entry_matches_query("Interstellar (2014)", "/movies/x.mkv", "stellar"));
-        assert!(library_entry_matches_query("Interstellar (2014)", "/movies/x.mkv", "STELLAR"));
-        assert!(!library_entry_matches_query("Interstellar (2014)", "/movies/x.mkv", "arrival"));
-    }
-
-    #[test]
-    fn a_search_also_matches_the_path_when_the_title_does_not() {
-        // A remote client searching by folder name -- "the office", say -- is exactly as legitimate
-        // a search as one by parsed title, and the title alone would miss it here.
-        assert!(library_entry_matches_query(
-            "S01E01",
-            "/media/The Office/S01E01.mkv",
-            "the office"
-        ));
-    }
-
-    #[test]
-    fn an_empty_query_matches_everything() {
-        assert!(library_entry_matches_query("Anything", "/a/b.mkv", ""));
-    }
-
-    #[test]
-    fn a_search_query_with_no_match_anywhere_matches_nothing() {
-        assert!(!library_entry_matches_query(
-            "Interstellar",
-            "/movies/interstellar.mkv",
-            "arrival"
-        ));
     }
 
     #[test]
@@ -1844,6 +1809,32 @@ mod tests {
         let second = scan_library_indexed(&root, &db, &cache);
         assert_eq!(second.files.len(), 1);
         assert_eq!(second.files[0].container, Some(Container::DiscStructure));
+    }
+
+    #[test]
+    fn scan_library_indexed_overlays_an_nfo_sidecars_title_just_like_the_cli_index_path_does() {
+        // The CLI's `reindex::scan_indexed` and this function are two independent reconstructions of
+        // the same index, and before this test existed the sidecar overlay only reached the former --
+        // a paired client would see a different title than `lumen scan --index` for the same file.
+        let root = temp_dir("indexed-nfo");
+        std::fs::write(root.join("Movie.mkv"), mkv_bytes()).unwrap();
+        std::fs::write(
+            root.join("Movie.nfo"),
+            b"<movie><title>The Real Title</title><year>1999</year></movie>",
+        )
+        .unwrap();
+        let db = root.join(".lumen-index");
+        let cache: Mutex<HashMap<PathBuf, ScannedFile>> = Mutex::new(HashMap::new());
+
+        let scan = scan_library_indexed(&root, &db, &cache);
+        assert_eq!(scan.files.len(), 1, "{:?}", scan.files);
+        assert_eq!(scan.files[0].parsed.title, "The Real Title");
+        assert_eq!(scan.files[0].parsed.year, Some(1999));
+
+        // And a second, warm pass (cache already holds this file) must keep re-applying the overlay,
+        // not just the first, cold-start classification.
+        let second = scan_library_indexed(&root, &db, &cache);
+        assert_eq!(second.files[0].parsed.title, "The Real Title");
     }
 
     #[test]

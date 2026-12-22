@@ -20,6 +20,7 @@ lumen-probe.workspace = true
 lumen-match.workspace = true
 lumen-identity.workspace = true
 lumen-index.workspace = true
+lumen-meta.workspace = true
 lumen-discovery.workspace = true
 lumen-segment.workspace = true
 # Only for `lumen serve`'s pairing codes and tokens. `unsafe_code` is denied workspace-wide, which

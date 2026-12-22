@@ -58,8 +58,17 @@ Options
   --seconds <n>       play only n seconds of each file (default 20 for `test`)
   --limit <n>         stop after n playable files
   --depth <n>         maximum directory depth
+  --search <query>    keep only files whose display label (title, plus year or episode) or
+                      path contain query (case-insensitive); combined with --limit, the limit
+                      caps the matches, not the files walked
   --identify          compute a content identity per file and report duplicates
   --include-samples   keep files that look like sample clips
+  --index <db>        reuse a persistent library index (see `lumen reindex`) instead of re-probing
+                      every file on every run; only the files that actually changed since the last
+                      run are re-probed. Valid only with exactly one path and not together with
+                      --depth (the index walks the whole tree itself). A content identity is computed
+                      for free as a side effect of keeping the index correct, so duplicate detection
+                      works even without --identify.
   --shuffle           play in random order
   --windowed          do not go fullscreen
   --paused            start paused
@@ -229,7 +238,8 @@ fn passthrough(args: &[String]) -> Vec<String> {
 
 /// Everything that is neither a flag, a flag's value, nor after `--`.
 fn positional(args: &[String]) -> Vec<PathBuf> {
-    const TAKES_VALUE: &[&str] = &["--seconds", "--limit", "--depth", "--vo", "--hwdec", "--json"];
+    const TAKES_VALUE: &[&str] =
+        &["--seconds", "--limit", "--depth", "--vo", "--hwdec", "--json", "--index", "--search"];
     let stop = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let mut out = Vec::new();
     let mut i = 0;
@@ -273,15 +283,33 @@ fn run(cmd: &str, args: &[String]) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    let index_db: Option<PathBuf> = value(args, "--index").map(PathBuf::from);
+    if index_db.is_some() {
+        if roots.len() != 1 {
+            return Err("--index only supports a single library root".into());
+        }
+        if value(args, "--depth").is_some() {
+            return Err(
+                "--depth is not supported together with --index (the index walks the whole tree \
+                 itself); drop --index to use --depth"
+                    .into(),
+            );
+        }
+    }
+
     let opts = ScanOptions {
         identify: flag(args, "--identify"),
         include_samples: flag(args, "--include-samples"),
         limit: value(args, "--limit").and_then(|v| v.parse().ok()),
         max_depth: value(args, "--depth").and_then(|v| v.parse().ok()),
+        search: value(args, "--search"),
     };
 
     eprintln!("scanning {} path(s)...", roots.len());
-    let found = scan::scan(&roots, &opts);
+    let found = match &index_db {
+        Some(db) => reindex::scan_indexed(&roots[0], db, &opts),
+        None => scan::scan(&roots, &opts),
+    };
     println!("{}", report::render_scan(&found));
 
     if cmd == "items" {
@@ -318,6 +346,16 @@ fn run(cmd: &str, args: &[String]) -> Result<ExitCode, String> {
     if let Some(h) = value(args, "--hwdec") {
         play.hwdec = h;
     }
+    // Resume tracking is `play`-only, deliberately not `test`: a fast `--seconds 20` walkthrough is
+    // a health check, not real viewing, and recording "watch state" for files it only opened briefly
+    // to see if they work would be actively wrong, not merely unhelpful. See `PlayOptions::
+    // resume_from`'s own doc comment.
+    if cmd == "play"
+        && let Some(db) = &index_db
+    {
+        play.track_resume = true;
+        play.resume_from = reindex::load_resume_positions(db);
+    }
 
     match &play.seconds_each {
         Some(n) => println!("playing {} files, {n} s each\n", order.len()),
@@ -335,6 +373,15 @@ fn run(cmd: &str, args: &[String]) -> Result<ExitCode, String> {
     println!("{}", report::render_session(&session));
     record_calibration(&session);
     write_json(args, &found, Some(&session))?;
+
+    // Best-effort, like every other indexed-mode side effect in this file: a session that actually
+    // played is never retroactively a failure because its resume bookkeeping could not be saved.
+    if let Some(db) = &index_db
+        && !session.resume_updates.is_empty()
+        && let Err(e) = reindex::save_resume_updates(db, &session.resume_updates)
+    {
+        eprintln!("warning: could not save resume positions to {}: {e}", db.display());
+    }
 
     // A failed file is the finding. Exiting zero on a run that could not open half the library would
     // make this useless in a script. A run that played nothing at all -- e.g. mpv's whole process
@@ -894,6 +941,117 @@ mod tests {
     fn no_paths_is_an_actionable_error() {
         let err = run("scan", &argv(&["--shuffle"])).unwrap_err();
         assert!(err.contains("at least one file or folder"), "{err}");
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("lumen-main-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn file(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+            let p = self.0.join(rel);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn mkv_bytes() -> Vec<u8> {
+        let mut v = vec![0x1A, 0x45, 0xDF, 0xA3];
+        v.extend(std::iter::repeat_n(0u8, 64));
+        v
+    }
+
+    #[test]
+    fn index_requires_exactly_one_root() {
+        let d1 = TempDir::new("index-multi-1");
+        let d2 = TempDir::new("index-multi-2");
+        let err = run(
+            "scan",
+            &argv(&[d1.0.to_str().unwrap(), d2.0.to_str().unwrap(), "--index", "/tmp/x.idx"]),
+        )
+        .unwrap_err();
+        assert!(err.contains("single library root"), "{err}");
+    }
+
+    #[test]
+    fn index_and_depth_together_is_a_clear_error_not_silent_misbehavior() {
+        let d = TempDir::new("index-depth");
+        let err =
+            run("scan", &argv(&[d.0.to_str().unwrap(), "--index", "/tmp/x.idx", "--depth", "1"]))
+                .unwrap_err();
+        assert!(err.contains("--depth"), "{err}");
+    }
+
+    #[test]
+    fn scan_with_index_actually_persists_a_db_file_and_finds_the_library() {
+        let d = TempDir::new("index-e2e");
+        d.file("Movie (2020).mkv", &mkv_bytes());
+        let db = d.0.join("lib.idx");
+
+        run("scan", &argv(&[d.0.to_str().unwrap(), "--index", db.to_str().unwrap()])).unwrap();
+        assert!(db.exists(), "--index must persist the index file it was pointed at");
+    }
+
+    #[test]
+    fn search_filters_the_scan_to_matching_titles() {
+        let d = TempDir::new("search-e2e");
+        d.file("Interstellar (2014).mkv", &mkv_bytes());
+        d.file("Arrival (2016).mkv", &mkv_bytes());
+        let json = d.0.join("report.json");
+
+        run(
+            "scan",
+            &argv(&[
+                d.0.to_str().unwrap(),
+                "--search",
+                "stellar",
+                "--json",
+                json.to_str().unwrap(),
+            ]),
+        )
+        .unwrap();
+
+        let text = std::fs::read_to_string(&json).unwrap();
+        assert!(text.contains("Interstellar"), "{text}");
+        assert!(!text.contains("Arrival"), "{text}");
+    }
+
+    #[test]
+    fn search_also_works_against_the_index_backed_path() {
+        let d = TempDir::new("search-index-e2e");
+        d.file("Interstellar (2014).mkv", &mkv_bytes());
+        d.file("Arrival (2016).mkv", &mkv_bytes());
+        let db = d.0.join("lib.idx");
+        let json = d.0.join("report.json");
+
+        run(
+            "scan",
+            &argv(&[
+                d.0.to_str().unwrap(),
+                "--index",
+                db.to_str().unwrap(),
+                "--search",
+                "stellar",
+                "--json",
+                json.to_str().unwrap(),
+            ]),
+        )
+        .unwrap();
+
+        let text = std::fs::read_to_string(&json).unwrap();
+        assert!(text.contains("Interstellar"), "{text}");
+        assert!(!text.contains("Arrival"), "{text}");
     }
 
     /// `SETUP_SCRIPT` (see its own doc comment) had a real bug -- `$dest` silently reading back as

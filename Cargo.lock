@@ -386,6 +386,7 @@ dependencies = [
  "lumen-identity",
  "lumen-index",
  "lumen-match",
+ "lumen-meta",
  "lumen-model",
  "lumen-playback",
  "lumen-probe",

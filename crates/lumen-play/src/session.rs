@@ -10,6 +10,7 @@
 //! finishes even if the first fifty are corrupt. That is the "no refusal" guarantee (`docs/11` §G2)
 //! applied to the playlist as a whole.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -17,6 +18,15 @@ use std::time::{Duration, Instant};
 use crate::ipc::{self, Mpv};
 use crate::json::Value;
 use crate::scan::{Scan, ScannedFile};
+
+/// How often [`run`] polls `time-pos` for the currently-playing file when [`PlayOptions::
+/// track_resume`] is on. A cooldown, not a per-tick cost: gated behind `track_resume` itself, so
+/// `lumen test`'s fast walkthrough mode and a plain `play` with no index to persist into (the
+/// default) never pay even one extra IPC round trip for a feature that has nowhere to write its
+/// answer. Five seconds is frequent enough that quitting mid-file rarely loses more than a few
+/// seconds of real progress, without turning the main loop's otherwise-idle 250 ms tick into a
+/// steady stream of property reads competing with actual playback control.
+const RESUME_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Default)]
 pub struct PlayOptions {
@@ -42,6 +52,21 @@ pub struct PlayOptions {
     /// a sink that cannot accept a bitstream would get silence rather than the PCM fallback mpv
     /// otherwise provides.
     pub audio_passthrough: bool,
+    /// Resume each file at the saved position it maps to here (`docs/15` §A's watch-state slice),
+    /// and track where playback actually leaves off so the caller can persist an updated position
+    /// afterward (see [`SessionReport::resume_updates`]). Keyed by each file's own path exactly as
+    /// the caller's `Scan` carries it -- not the possibly-remuxed cache path `preflight` may actually
+    /// hand mpv -- since that is the identity a persisted index knows the file by.
+    ///
+    /// Off by default (an empty map plus `track_resume: false` costs nothing): `lumen test`'s fast
+    /// per-file walkthrough has no business recording "watch state" for files it only opened for a
+    /// few seconds as a health check, and a plain, non-indexed `play` has nowhere to persist a
+    /// position to begin with.
+    pub resume_from: BTreeMap<PathBuf, f64>,
+    /// Whether this session should track and report resume positions at all -- see `resume_from`'s
+    /// own doc comment for why this is a separate flag rather than inferred from the map being
+    /// non-empty: a library with nothing yet to resume still wants tracking armed from file one.
+    pub track_resume: bool,
 }
 
 impl PlayOptions {
@@ -226,6 +251,12 @@ pub struct SessionReport {
     pub elapsed_s: f64,
     /// mpv exited before the playlist finished.
     pub ended_early: bool,
+    /// What this session learned about where to resume each file it actually played, for the caller
+    /// to persist (`docs/15` §A). `Some(seconds)` to save a new position; `None` to clear whatever
+    /// was saved before -- a file watched to completion, or barely started, has nothing worth
+    /// resuming (see `resume_value`'s own doc comment). Only ever populated when `PlayOptions::
+    /// track_resume` was on; empty otherwise, same as every other opt-in cost in this session.
+    pub resume_updates: Vec<(PathBuf, Option<f64>)>,
 }
 
 impl SessionReport {
@@ -499,6 +530,23 @@ pub fn run(
     // Counter baselines, so per-file late-frame counts are deltas rather than the run's total.
     let mut base_delayed = 0u64;
     let mut base_dropped = 0u64;
+    // The most recent `time-pos` this session has observed for each file index currently or
+    // previously playing -- fed by the periodic poll below, drained by `finalize_resume` the moment
+    // a file is left behind (either a later `start-file`, or the session ending). Never grows beyond
+    // one or two live entries at a time regardless of playlist size, since every entry is removed
+    // the moment its file is finalized.
+    let mut last_known_pos: HashMap<usize, f64> = HashMap::new();
+    let mut last_resume_poll = Instant::now();
+    // Guards the poll below against the exact staleness window this file's own `path`-property
+    // comment (below, on `start-file`) already documents as real: immediately after `start-file`
+    // sets `current` to the file about to load, mpv can still report the *previous* file's
+    // properties -- including `time-pos` -- until `file-loaded` actually arrives for the new one.
+    // Without this guard, a poll landing in that window would record the file being LEFT's position
+    // under the NEW file's index, and if the new file is short enough to be left behind again before
+    // a later, correct poll overwrites it, `finalize_resume` would save that borrowed, wrong position
+    // as if it were the new file's own. `false` whenever `current` just changed and no `file-loaded`
+    // has confirmed it yet; `true` from the moment it has.
+    let mut current_loaded = false;
 
     loop {
         if let Ok(Some(_)) = child.try_wait() {
@@ -515,6 +563,17 @@ pub fn run(
             file_started = Instant::now();
         }
 
+        if opts.track_resume
+            && current_loaded
+            && let Some(i) = current
+            && last_resume_poll.elapsed() >= RESUME_POLL_INTERVAL
+        {
+            if let Some(pos) = mpv.get_f64("time-pos") {
+                last_known_pos.insert(i, pos);
+            }
+            last_resume_poll = Instant::now();
+        }
+
         let Some(event) = mpv.next_event(Duration::from_millis(250)) else {
             // (no event this tick)
             if mpv.is_closed() {
@@ -529,8 +588,20 @@ pub fn run(
 
         match ipc::event_name(&event) {
             Some("start-file") => {
-                current = event_index(&event, &ids)
+                let next = event_index(&event, &ids)
                     .or_else(|| current.map(|c| (c + 1).min(total - 1)).or(Some(0)));
+                // The file this session is about to leave behind has nothing more to tell the
+                // periodic poll above; finalize whatever position it last observed before `current`
+                // moves on to the next one.
+                if let Some(leaving) = current {
+                    finalize_resume(&mut report, &mut last_known_pos, leaving, opts.track_resume);
+                }
+                current = next;
+                // `current` now names the file about to load, but mpv itself has not caught up to
+                // it yet -- block the resume poll above until `file-loaded` confirms it has, so a
+                // poll landing in that gap cannot credit the new index with the outgoing file's
+                // still-being-reported `time-pos`.
+                current_loaded = false;
                 reached += 1;
                 file_started = Instant::now();
             }
@@ -541,6 +612,7 @@ pub fn run(
                     current = mpv.get_string("path").and_then(|p| by_path.get(&p).copied());
                 }
                 if let Some(i) = current {
+                    current_loaded = true;
                     collect_properties(&mut mpv, &mut report.results[i]);
                     base_delayed =
                         mpv.get_f64("vo-delayed-frame-count").unwrap_or(0.0).max(0.0) as u64;
@@ -554,6 +626,11 @@ pub fn run(
                     // reports.
                     report.results[i].fidelity =
                         crate::fidelity::assess(&report.results[i], files[i]);
+                    if opts.track_resume
+                        && let Some(&pos) = opts.resume_from.get(&report.results[i].path)
+                    {
+                        let _ = mpv.command(&["seek", &pos.to_string(), "absolute"]);
+                    }
                     progress(&report.results[i], i + 1, total);
                 }
             }
@@ -593,6 +670,13 @@ pub fn run(
         }
     }
 
+    // Whatever was playing when the session ended (mpv quit from `idle`, or `ended_early`) has no
+    // later `start-file` to trigger the same finalize the loop above does on every ordinary
+    // transition -- this is that same step, once, for whichever file was last.
+    if let Some(i) = current {
+        finalize_resume(&mut report, &mut last_known_pos, i, opts.track_resume);
+    }
+
     report.elapsed_s = start.elapsed().as_secs_f64();
     mpv.quit();
     std::thread::sleep(Duration::from_millis(200));
@@ -601,6 +685,50 @@ pub fn run(
     let _ = std::fs::remove_file(&ipc_path);
     let _ = std::fs::remove_file(&playlist);
     Ok(report)
+}
+
+/// Drain whatever position the periodic poll last observed for file `i` into [`SessionReport::
+/// resume_updates`], trimmed by [`resume_value`]'s near-start/near-end rule. A no-op whenever
+/// `track_resume` is off, or when nothing was ever actually polled for this file (it played for
+/// less than one [`RESUME_POLL_INTERVAL`] before the session moved on, in which case leaving
+/// whatever resume position already existed untouched is the safer answer than guessing from no
+/// real observation at all).
+fn finalize_resume(
+    report: &mut SessionReport,
+    last_known_pos: &mut HashMap<usize, f64>,
+    i: usize,
+    track_resume: bool,
+) {
+    if !track_resume {
+        return;
+    }
+    if let Some(pos) = last_known_pos.remove(&i) {
+        let duration = report.results[i].duration;
+        let path = report.results[i].path.clone();
+        report.resume_updates.push((path, resume_value(pos, duration)));
+    }
+}
+
+/// Trim a tracked position down to what is actually worth resuming from, or `None` to clear any
+/// existing resume record instead -- the same "mark as watched, start over next time" convention
+/// mainstream players use for a file finished (or barely started) rather than genuinely left midway.
+/// `None` on either edge is deliberate, not merely "nothing to report": a near-complete rewatch of a
+/// file that already had a stale resume position must actually clear it, not leave the old one in
+/// place for the next session to land on by surprise.
+fn resume_value(pos: f64, duration: Option<f64>) -> Option<f64> {
+    const MIN_WORTH_RESUMING: f64 = 30.0;
+    const NEAR_END_MARGIN: f64 = 30.0;
+    const NEAR_END_FRACTION: f64 = 0.95;
+    if pos < MIN_WORTH_RESUMING {
+        return None;
+    }
+    if let Some(d) = duration
+        && d > 0.0
+        && (pos > d - NEAR_END_MARGIN || pos > d * NEAR_END_FRACTION)
+    {
+        return None;
+    }
+    Some(pos)
 }
 
 fn collect_properties(mpv: &mut Mpv, r: &mut FileResult) {
@@ -968,6 +1096,98 @@ mod tests {
         assert!(!FileResult { seekable: Some(true), ..long.clone() }.unseekable());
         // A file that never opened has no index to complain about.
         assert!(!FileResult { outcome: Outcome::Failed("x".into()), ..long }.unseekable());
+    }
+
+    #[test]
+    fn resume_value_clears_a_position_that_barely_started() {
+        assert_eq!(resume_value(5.0, Some(3600.0)), None, "5 seconds is not worth resuming into");
+        assert_eq!(resume_value(29.9, None), None);
+    }
+
+    #[test]
+    fn resume_value_clears_a_position_near_the_end_by_the_flat_margin_alone() {
+        // duration = 100s, under the 600s point where the two near-end rules' boundaries cross:
+        // the flat 30s margin's boundary (70) sits *below* the 95%-fraction boundary (95) here, so
+        // a position past the margin but short of the fraction (70 < 80 <= 95) clears on the
+        // margin clause alone -- the fraction clause, checked on its own, would not have.
+        assert_eq!(resume_value(80.0, Some(100.0)), None);
+    }
+
+    #[test]
+    fn resume_value_clears_a_position_near_the_end_by_the_fraction_alone() {
+        // duration = 1_000s, past the 600s crossover: the 95%-fraction boundary (950) now sits
+        // *below* the flat margin's boundary (970), so a position past the fraction but short of
+        // the margin (950 < 960 <= 970) clears on the fraction clause alone -- the margin clause,
+        // checked on its own, would not have. The two tests together are why this function keeps
+        // both rules rather than just one: whichever boundary is lower decides, and which one that
+        // is flips at the 600s mark.
+        assert_eq!(resume_value(960.0, Some(1_000.0)), None);
+    }
+
+    #[test]
+    fn resume_value_keeps_a_genuine_midpoint_clear_of_either_near_end_rule() {
+        assert_eq!(resume_value(1_800.0, Some(3_600.0)), Some(1_800.0));
+    }
+
+    #[test]
+    fn resume_value_keeps_a_real_midpoint_even_with_no_known_duration() {
+        // A file whose duration mpv never reported must still be resumable -- the near-end rule
+        // simply cannot apply without one, which is the honest answer, not a reason to refuse.
+        assert_eq!(resume_value(600.0, None), Some(600.0));
+    }
+
+    #[test]
+    fn finalize_resume_is_a_no_op_when_resume_tracking_is_off() {
+        let mut report = SessionReport {
+            results: vec![FileResult::new(&dummy_file(), &PlayOptions::default())],
+            ..Default::default()
+        };
+        let mut last_known_pos = std::collections::HashMap::from([(0usize, 600.0)]);
+        finalize_resume(&mut report, &mut last_known_pos, 0, false);
+        assert!(report.resume_updates.is_empty());
+        assert!(last_known_pos.contains_key(&0), "nothing should even be drained when off");
+    }
+
+    #[test]
+    fn finalize_resume_is_a_no_op_when_nothing_was_ever_polled_for_this_file() {
+        // A file left behind before the first poll tick (e.g. `--seconds 3` in `lumen test`) must
+        // not silently clear or guess at whatever resume position already existed for it.
+        let mut report = SessionReport {
+            results: vec![FileResult::new(&dummy_file(), &PlayOptions::default())],
+            ..Default::default()
+        };
+        let mut last_known_pos = std::collections::HashMap::new();
+        finalize_resume(&mut report, &mut last_known_pos, 0, true);
+        assert!(report.resume_updates.is_empty());
+    }
+
+    #[test]
+    fn finalize_resume_records_a_real_midpoint_keyed_by_the_files_own_path() {
+        let mut report = SessionReport {
+            results: vec![FileResult {
+                duration: Some(3_600.0),
+                ..FileResult::new(&dummy_file(), &PlayOptions::default())
+            }],
+            ..Default::default()
+        };
+        let mut last_known_pos = std::collections::HashMap::from([(0usize, 1_800.0)]);
+        finalize_resume(&mut report, &mut last_known_pos, 0, true);
+        assert_eq!(report.resume_updates, vec![(PathBuf::from("/a.mkv"), Some(1_800.0))]);
+        assert!(!last_known_pos.contains_key(&0), "must be drained once finalized");
+    }
+
+    #[test]
+    fn finalize_resume_clears_a_near_complete_rewatch() {
+        let mut report = SessionReport {
+            results: vec![FileResult {
+                duration: Some(100.0),
+                ..FileResult::new(&dummy_file(), &PlayOptions::default())
+            }],
+            ..Default::default()
+        };
+        let mut last_known_pos = std::collections::HashMap::from([(0usize, 99.0)]);
+        finalize_resume(&mut report, &mut last_known_pos, 0, true);
+        assert_eq!(report.resume_updates, vec![(PathBuf::from("/a.mkv"), None)]);
     }
 
     #[test]

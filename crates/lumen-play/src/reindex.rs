@@ -6,12 +6,14 @@
 //! "what's on disk right now", `scan::classify` for "what is this file", called only when the index
 //! says a path actually needs it.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use lumen_index::{Index, ProbeResult, ReindexReport, load, save};
+use lumen_index::{Index, ProbeResult, ReindexReport, Resume, load, save};
+use lumen_meta::{FieldGroup, MetadataFragment};
 
-use crate::scan;
+use crate::scan::{self, Scan, ScanOptions};
 
 /// Default location for a library's persisted index: a hidden file at the library root.
 ///
@@ -60,6 +62,14 @@ pub(crate) fn lock_index(db: &Path) -> Result<std::fs::File, String> {
 /// with no error and no feedback, even though nothing about mpv or playback is actually wrong.
 /// `None` on a timeout (or any other failure opening the lock file) -- the caller's own fallback is
 /// the same "never a hard error, only ever slower" full scan a lock/load failure already takes.
+/// Shared bound for every caller that must not block indefinitely on another process holding the
+/// same index lock: `remote::server`'s own indexed rescan (a thread a connected client's command is
+/// itself blocked on) and [`scan_indexed`] below (an interactive one-shot CLI invocation -- nobody
+/// staring at a terminal wants `lumen play` to hang because some other `lumen reindex`/`verify`
+/// happens to be running against the same `--index` file right now). One constant, not two
+/// independently-chosen magic numbers that could silently drift apart.
+pub(crate) const INDEX_LOCK_WAIT: Duration = Duration::from_secs(2);
+
 pub(crate) fn try_lock_index_within(db: &Path, deadline: Duration) -> Option<std::fs::File> {
     let mut lock_path = db.as_os_str().to_os_string();
     lock_path.push(".lock");
@@ -145,6 +155,196 @@ pub(crate) fn classify_and_probe(path: &Path) -> Option<(scan::ScannedFile, Prob
         needs_review: (!notes.is_empty()).then(|| notes.join("; ")),
     };
     Some((f, probe))
+}
+
+/// Build a full [`Scan`] of `root`, backed by a persisted [`lumen_index::Index`] instead of walking
+/// and classifying every file on every single invocation -- `docs/15` §A, the one-shot-CLI
+/// counterpart to `remote::server`'s own `scan_library_indexed`.
+///
+/// That function exists for a *long-lived* `lumen serve` process: its in-memory cache pays the full
+/// classify-with-identify cost (a magic-byte sniff plus, for a new/changed path, up to a 3 MiB
+/// content sketch) once, ever, per process lifetime, amortised across however many later rescans that
+/// one process goes on to do. A one-shot `lumen scan`/`items`/`play`/`test` invocation starts a
+/// fresh, empty cache every single time it runs -- reusing that function's strategy verbatim here
+/// would pay the full cost on every single invocation, which is exactly the "stop re-probing
+/// everything every time" problem this function exists to fix. So this takes a different strategy
+/// suited to that different cost shape: load the index, let [`Index::reindex`] decide what actually
+/// needs [`classify_and_probe`]'s full identify cost (new, modified, or moved paths only -- the
+/// incremental win `Index::reindex`'s own doc comment describes), save the result back, then rebuild
+/// *every* live record into a full [`scan::ScannedFile`] without reclassifying a single one of them a
+/// second time: `scan::classify(path, size, false)` -- the cheap half of `classify`, no content
+/// sketch, just the same magic-byte sniff `scan::scan()`'s own default (non-`--identify`) walk
+/// already pays per file on every invocation regardless -- rebuilds `kind`/`container`/`confidence`/
+/// etc, and the record's own already-known `probe.sketch` is spliced in afterward as `identity`
+/// rather than recomputed, which is the entire point of having persisted it in the first place.
+///
+/// `identity` is therefore populated here unconditionally, regardless of `opts.identify`: indexed
+/// mode already has to compute a content sketch for every new/changed file to do its own
+/// move-detection (`classify_and_probe` hardcodes it on, same as always), so there is no reason to
+/// throw that answer away again just because the caller did not separately ask for `--identify` --
+/// duplicate detection (`duplicate_groups`) comes along for free the moment `--index` is in use.
+///
+/// Likewise, every live record's `.nfo` sidecar (if any) is read and merged here too -- `docs/14`
+/// §1.2's local-sidecar-outranks-everything-below-a-lock rule, applied the same way regardless of
+/// `opts.identify`, since reading a sidecar is cheap (one small file, same directory, already being
+/// visited) compared to the content sketch that *is* gated. Like `identity` above, this is a free
+/// bonus of indexed mode, not something a plain `scan::scan()` pays for.
+///
+/// Never a hard error: a lock/load/reindex failure falls back to a plain `scan::scan(&[root], opts)`,
+/// the same "an opt-in speed-up must never be the reason the library goes missing, only ever slower"
+/// posture `scan_library_indexed` already takes for the same three failure modes.
+///
+/// Uses [`try_lock_index_within`], not [`lock_index`]'s own unbounded wait: unlike the standalone
+/// `lumen reindex`/`lumen verify` subcommands, where blocking indefinitely is the right call because
+/// nothing else is waiting on the result, this is an interactive invocation of `scan`/`items`/`play`/
+/// `test` -- a person staring at a terminal must not have it hang because some other `lumen reindex`/
+/// `verify`, or a `lumen serve --index` sharing the same db, happens to hold the lock right now.
+pub fn scan_indexed(root: &Path, db: &Path, opts: &ScanOptions) -> Scan {
+    let fallback = || scan::scan(std::slice::from_ref(&root.to_path_buf()), opts);
+
+    let Some(_lock) = try_lock_index_within(db, INDEX_LOCK_WAIT) else { return fallback() };
+    let Ok(mut index) = load(db) else { return fallback() };
+    let observed = scan::candidate_paths(std::slice::from_ref(&root.to_path_buf()));
+
+    if index.reindex(&observed, |path, _fp| classify_and_probe(path).map(|(_, p)| p)).is_err() {
+        return fallback();
+    }
+    // Best-effort, same as `scan_library_indexed`: losing this save just means the next invocation
+    // re-probes a little more than it strictly needed to, never wrong or missing data.
+    let _ = save(db, &index);
+
+    let mut files: Vec<scan::ScannedFile> = index
+        .iter()
+        .map(|r| {
+            let mut f = if let Some(marker) = scan::disc_structure_marker(&r.path) {
+                scan::disc_structure(&r.path, &marker)
+            } else {
+                scan::classify(&r.path, r.fingerprint.size, false)
+            };
+            f.identity = r.probe.sketch;
+            overlay_sidecar_metadata(&mut f, r);
+            f
+        })
+        .collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    scan::apply_options(
+        Scan { files, unreadable: Vec::new(), skipped_samples: 0, truncated: false },
+        opts,
+    )
+}
+
+/// Merge `record`'s `.nfo` sidecar (if any) with its filename-derived title/year and overlay the
+/// result back onto `f.parsed` -- the one place this happens, shared by [`scan_indexed`]'s own
+/// reconstruction loop and `remote::server::scan_library_indexed`'s cache-fill path, so a running
+/// `lumen serve --index` process and a one-shot `lumen scan`/`play --index` CLI invocation apply
+/// `docs/14` §1.2's sidecar-over-filename-parse precedence to the exact same file identically,
+/// rather than the two drifting into "the CLI path shows the real title, the server path doesn't."
+///
+/// `f.path` is used to look up the sidecar (not `record.path`, though today the two are always the
+/// same path) because this is the one piece of a [`scan::ScannedFile`] that is independently correct
+/// for either caller's own on-disk reality, while `record` supplies everything `.bundle()` needs to
+/// know about the file's own probed identity.
+///
+/// A sidecar `<year>` tag that fails to parse as a number is dropped silently here -- the same
+/// documented "an optional field a sidecar got wrong is not a reason to lose the rest of its real
+/// data, nor the file's own derived parse" policy [`read_sidecar_fragment`] already takes for a
+/// missing or unreadable `.nfo` altogether, just one field narrower: the title half of the same
+/// sidecar still applies even when its year half doesn't parse.
+pub(crate) fn overlay_sidecar_metadata(
+    f: &mut scan::ScannedFile,
+    record: &lumen_index::IndexRecord,
+) {
+    let sidecar = read_sidecar_fragment(&f.path);
+    let bundle = record.bundle(sidecar.as_ref());
+    if let Some(title) = bundle.value(FieldGroup::Titles, "title") {
+        f.parsed.title = title.to_string();
+    }
+    if let Some(year) = bundle.value(FieldGroup::ReleaseDates, "year").and_then(|y| y.parse().ok())
+    {
+        f.parsed.year = Some(year);
+    }
+}
+
+/// Locate `media_path`'s `.nfo` sidecar under three of Kodi's own naming conventions -- `None` when
+/// none of them exist, which is the overwhelmingly common case, not something worth an error for.
+///
+/// A disc structure (`media_path` is a directory, per `scan::disc_structure_marker`) is checked both
+/// for `movie.nfo` inside it (the convention Kodi itself uses for a folder-based title) and, failing
+/// that, for a same-name sibling *next to* the folder (`Interstellar (2014)/` -> `Interstellar
+/// (2014).nfo`) -- Kodi accepts either placement for a disc rip, and real libraries use both. A
+/// regular file is checked for a same-stem sibling (`Movie (2020).mkv` -> `Movie (2020).nfo`).
+///
+/// Deliberately does not look for a series-level `tvshow.nfo`: that is show-wide metadata meant to
+/// be merged across every episode under it, a different shape of problem from "one sidecar, one
+/// item" this function (and `read_sidecar_fragment`'s one-fragment-per-file return type) is built
+/// around, not something this function degrading past without comment.
+fn sidecar_nfo_path(media_path: &Path) -> Option<PathBuf> {
+    if media_path.is_dir() {
+        let inside = media_path.join("movie.nfo");
+        if inside.is_file() {
+            return Some(inside);
+        }
+        let sibling = media_path.with_extension("nfo");
+        return sibling.is_file().then_some(sibling);
+    }
+    let candidate = media_path.with_extension("nfo");
+    candidate.is_file().then_some(candidate)
+}
+
+/// Read and parse `media_path`'s `.nfo` sidecar, if one exists.
+///
+/// `None` covers both "no sidecar" and "a sidecar exists but could not be read" (permissions, a
+/// dangling symlink, a race against something deleting it) -- same "degrade, never abort the scan
+/// over a metadata nicety" posture as every other fallback in this module. Read as raw bytes and
+/// lossily re-decoded rather than `read_to_string`, so a `.nfo` some older tool wrote in Latin-1 or
+/// with a stray invalid byte still yields whatever tags `lumen_meta::parse_nfo` can find, instead of
+/// losing the whole file to a UTF-8 validation error.
+fn read_sidecar_fragment(media_path: &Path) -> Option<MetadataFragment> {
+    let path = sidecar_nfo_path(media_path)?;
+    let bytes = std::fs::read(&path).ok()?;
+    Some(lumen_meta::parse_nfo(&String::from_utf8_lossy(&bytes)))
+}
+
+/// Build a path -> saved-resume-seconds lookup from the index at `db`, for a `play` session to seek
+/// each file to before it starts -- the read side of `docs/15` §A's watch-state slice.
+///
+/// Best-effort, same posture as [`scan_indexed`]: a lock/load failure just means no file resumes
+/// this run, not a hard error that would abort playback over a convenience feature.
+pub fn load_resume_positions(db: &Path) -> BTreeMap<PathBuf, f64> {
+    let Some(_lock) = try_lock_index_within(db, INDEX_LOCK_WAIT) else { return BTreeMap::new() };
+    let Ok(index) = load(db) else { return BTreeMap::new() };
+    index.iter().filter_map(|r| r.resume.map(|res| (r.path.clone(), res.seconds))).collect()
+}
+
+/// Apply a finished `play` session's own resume findings back onto the index at `db` -- the write
+/// side of the same slice. `updates` is `session::SessionReport::resume_updates` exactly as `play`
+/// produced it: `Some(seconds)` saves a position, `None` clears one.
+///
+/// A deliberately separate, short lock/load/save cycle of its own, not the same lock [`scan_indexed`]
+/// held while reconciling: that lock cannot be held across an entire playback session (minutes to
+/// hours of real viewing), which would stall any other `lumen reindex`/`verify`/`serve --index`
+/// sharing the same db file for as long as the viewer kept watching. A real failure here (unlike
+/// every *other* indexed-mode fallback in this module) is reported to the caller rather than
+/// silently swallowed -- a session that genuinely played has nothing left to fall back to for this
+/// step, and a person who just watched most of a film is owed a reason their progress was not saved.
+pub fn save_resume_updates(db: &Path, updates: &[(PathBuf, Option<f64>)]) -> Result<(), String> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let Some(_lock) = try_lock_index_within(db, INDEX_LOCK_WAIT) else {
+        return Err(format!("could not lock {} within {:?}", db.display(), INDEX_LOCK_WAIT));
+    };
+    let mut index = load(db).map_err(|e| format!("reading {}: {e}", db.display()))?;
+    for (path, seconds) in updates {
+        let resume = seconds.map(|seconds| Resume { seconds, updated_at_unix_secs: now });
+        index.set_resume(path, resume);
+    }
+    save(db, &index).map_err(|e| format!("writing {}: {e}", db.display()))
 }
 
 /// A short, human-readable line for the CLI -- not the only way to consume a [`ReindexReport`], but
@@ -403,5 +603,350 @@ mod tests {
         );
         assert!(final_index.get(&movie_b).is_some(), "process B's own discovery must be present");
         assert!(final_index.get(&existing).is_some(), "the original baseline record must survive");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // scan_indexed -- the one-shot-CLI counterpart to `remote::server::scan_library_indexed`
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn scan_indexed_finds_the_same_playable_files_a_plain_scan_would() {
+        let d = TempDir::new("scan-indexed-basic");
+        d.file("Movie (2020).mkv", &mkv_bytes());
+        let db = d.0.join(".lumen-index");
+
+        let s = scan_indexed(&d.0, &db, &ScanOptions::default());
+        assert_eq!(s.playable().count(), 1, "{:?}", s.files);
+        assert_eq!(s.files[0].parsed.title, "Movie");
+        assert_eq!(s.files[0].parsed.year, Some(2020));
+        assert!(db.exists(), "the index must actually be persisted as a side effect");
+    }
+
+    #[test]
+    fn scan_indexed_populates_identity_even_without_identify_being_asked_for() {
+        // Indexed mode already has to compute a content sketch to do its own move-detection, so
+        // duplicate detection comes along for free -- unlike a plain `scan::scan()`, where identity
+        // is `None` unless `--identify` is explicitly requested.
+        let d = TempDir::new("scan-indexed-identity");
+        d.file("Movie.mkv", &mkv_bytes());
+        let db = d.0.join(".lumen-index");
+
+        let s = scan_indexed(&d.0, &db, &ScanOptions::default());
+        assert!(s.files[0].identity.is_some(), "{:?}", s.files[0]);
+    }
+
+    #[test]
+    fn scan_indexed_over_an_unchanged_library_reprobes_nothing_but_still_reports_every_file() {
+        let d = TempDir::new("scan-indexed-unchanged");
+        d.file("A.mkv", &mkv_bytes());
+        d.file("B.mkv", &mkv_bytes());
+        let db = d.0.join(".lumen-index");
+
+        let first = scan_indexed(&d.0, &db, &ScanOptions::default());
+        assert_eq!(first.playable().count(), 2);
+
+        // A second pass over an untouched library must still return every file, fully reconstructed,
+        // even though `Index::reindex` itself probed none of them again this time.
+        let second = scan_indexed(&d.0, &db, &ScanOptions::default());
+        assert_eq!(second.playable().count(), 2, "{:?}", second.files);
+        assert!(second.files.iter().all(|f| f.identity.is_some()));
+        let first_paths: Vec<_> = first.files.iter().map(|f| f.path.clone()).collect();
+        let second_paths: Vec<_> = second.files.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(first_paths, second_paths);
+    }
+
+    #[test]
+    fn scan_indexed_rebuilds_a_disc_structure_as_one_item_with_its_real_recursive_size() {
+        // The reconstruction path must recognise a disc-structure record by its marker rather than
+        // trying to `scan::classify` a directory as if it were a file (which would either fail to
+        // open or silently misclassify it as `MediaKind::Other`, dropping it from `playable()`
+        // entirely) -- and must use `scan::disc_structure`'s own recursive size, not the directory's
+        // own tiny on-disk metadata size that `IndexRecord::fingerprint.size` actually stores for it.
+        let d = TempDir::new("scan-indexed-disc");
+        d.file("Interstellar (2014)/VIDEO_TS/VTS_01_1.VOB", &[0u8; 1_000_000]);
+        d.file("Interstellar (2014)/VIDEO_TS/VTS_01_2.VOB", &[0u8; 1_000_000]);
+        d.file("Interstellar (2014)/VIDEO_TS/VIDEO_TS.IFO", &[0u8; 1_000]);
+        let db = d.0.join(".lumen-index");
+
+        let s = scan_indexed(&d.0, &db, &ScanOptions::default());
+        assert_eq!(s.playable().count(), 1, "{:?}", s.files);
+        let disc = &s.files[0];
+        assert!(disc.path.ends_with("Interstellar (2014)"), "{:?}", disc.path);
+        assert_eq!(disc.size, 2_001_000, "must be the recursive disc size, not the dir's own size");
+        assert_eq!(disc.parsed.title, "Interstellar");
+
+        // And again on a second, unchanged pass, to prove the reconstruction path (not just the
+        // first-probe path) handles a disc structure correctly too.
+        let second = scan_indexed(&d.0, &db, &ScanOptions::default());
+        assert_eq!(second.playable().count(), 1, "{:?}", second.files);
+        assert_eq!(second.files[0].size, 2_001_000);
+    }
+
+    #[test]
+    fn scan_indexed_applies_the_limit_and_sample_skip_options_like_a_plain_scan() {
+        let d = TempDir::new("scan-indexed-options");
+        d.file("Film-sample.mkv", &mkv_bytes());
+        d.file("A.mkv", &mkv_bytes());
+        d.file("B.mkv", &mkv_bytes());
+        let db = d.0.join(".lumen-index");
+
+        let s = scan_indexed(&d.0, &db, &ScanOptions::default());
+        assert_eq!(s.playable().count(), 2, "the sample clip must be skipped by default");
+        assert_eq!(s.skipped_samples, 1);
+
+        let limited =
+            scan_indexed(&d.0, &db, &ScanOptions { limit: Some(1), ..Default::default() });
+        assert_eq!(limited.playable().count(), 1);
+        assert!(limited.truncated);
+    }
+
+    #[test]
+    fn scan_indexed_applies_the_search_option_like_a_plain_scan() {
+        let d = TempDir::new("scan-indexed-search");
+        d.file("Interstellar (2014).mkv", &mkv_bytes());
+        d.file("Arrival (2016).mkv", &mkv_bytes());
+        let db = d.0.join(".lumen-index");
+
+        let s = scan_indexed(
+            &d.0,
+            &db,
+            &ScanOptions { search: Some("stellar".into()), ..Default::default() },
+        );
+        assert_eq!(s.playable().count(), 1, "{:?}", s.files);
+        assert_eq!(s.files[0].parsed.title, "Interstellar");
+    }
+
+    #[test]
+    fn scan_indexed_combines_resume_an_nfo_overlay_and_search_on_the_same_call() {
+        // Resume, the NFO overlay, and `--search` each have their own isolated test elsewhere in
+        // this file; this one exercises all three together, including the one real ordering
+        // dependency between them -- the sidecar overlay is applied per-record, before
+        // `scan::apply_options` (and its `--search` filter) ever runs, so a query must be able to
+        // match the *overlaid* title, not just the raw filename-derived one it would otherwise
+        // never see.
+        let d = TempDir::new("nfo-resume-search");
+        d.file("Alpha.mkv", &mkv_bytes());
+        d.file("Alpha.nfo", b"<movie><title>Stellar Voyage</title></movie>");
+        d.file("Beta.mkv", &mkv_bytes());
+        let db = d.0.join(".lumen-index");
+
+        scan_indexed(&d.0, &db, &ScanOptions::default());
+        save_resume_updates(&db, &[(d.0.join("Alpha.mkv"), Some(777.0))]).unwrap();
+
+        // "stellar" matches nothing in Alpha's raw filename -- only the sidecar-overlaid title.
+        let opts = ScanOptions { search: Some("stellar".into()), ..Default::default() };
+        let s = scan_indexed(&d.0, &db, &opts);
+        assert_eq!(s.playable().count(), 1, "{:?}", s.files);
+        assert_eq!(s.files[0].parsed.title, "Stellar Voyage");
+
+        // The resume position saved before the search-filtered call must survive it -- the two
+        // features share one index file but must not corrupt one another.
+        let resumes = load_resume_positions(&db);
+        assert_eq!(resumes.get(&d.0.join("Alpha.mkv")), Some(&777.0));
+    }
+
+    #[test]
+    fn scan_indexed_falls_back_to_a_plain_scan_when_the_lock_cannot_be_acquired() {
+        let d = TempDir::new("scan-indexed-fallback");
+        d.file("Movie.mkv", &mkv_bytes());
+        let db = d.0.join(".lumen-index");
+
+        let _held = lock_index(&db).unwrap();
+        let s = scan_indexed(&d.0, &db, &ScanOptions::default());
+        assert_eq!(
+            s.playable().count(),
+            1,
+            "a busy lock must degrade to a full scan, not an error"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // .nfo sidecar overlay -- docs/14 §1.2's local-sidecar-outranks-everything-below-a-lock rule
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn scan_indexed_overlays_an_nfo_sidecars_title_and_year_over_the_filename_parse() {
+        let d = TempDir::new("nfo-overlay");
+        d.file("Movie.mkv", &mkv_bytes());
+        d.file("Movie.nfo", b"<movie><title>The Real Title</title><year>1999</year></movie>");
+        let db = d.0.join(".lumen-index");
+
+        let s = scan_indexed(&d.0, &db, &ScanOptions::default());
+        assert_eq!(s.playable().count(), 1, "{:?}", s.files);
+        assert_eq!(s.files[0].parsed.title, "The Real Title");
+        assert_eq!(s.files[0].parsed.year, Some(1999));
+    }
+
+    #[test]
+    fn scan_indexed_with_no_sidecar_keeps_the_filename_parsed_title() {
+        let d = TempDir::new("nfo-absent");
+        d.file("Movie (2020).mkv", &mkv_bytes());
+        let db = d.0.join(".lumen-index");
+
+        let s = scan_indexed(&d.0, &db, &ScanOptions::default());
+        assert_eq!(s.files[0].parsed.title, "Movie");
+        assert_eq!(s.files[0].parsed.year, Some(2020));
+    }
+
+    #[test]
+    fn scan_indexed_ignores_a_sidecar_with_an_unparseable_year_rather_than_erroring() {
+        let d = TempDir::new("nfo-bad-year");
+        d.file("Movie.mkv", &mkv_bytes());
+        d.file("Movie.nfo", b"<movie><year>unknown</year></movie>");
+        let db = d.0.join(".lumen-index");
+
+        let s = scan_indexed(&d.0, &db, &ScanOptions::default());
+        assert_eq!(
+            s.files[0].parsed.year, None,
+            "a non-numeric sidecar year must be dropped, not panic or poison the real parse"
+        );
+    }
+
+    #[test]
+    fn scan_indexed_finds_a_disc_structures_movie_nfo_inside_the_folder() {
+        let d = TempDir::new("nfo-disc");
+        d.file("Interstellar (2014)/VIDEO_TS/VTS_01_1.VOB", &[0u8; 1_000_000]);
+        d.file("Interstellar (2014)/VIDEO_TS/VIDEO_TS.IFO", &[0u8; 1_000]);
+        d.file(
+            "Interstellar (2014)/movie.nfo",
+            b"<movie><title>Interstellar (IMAX Edition)</title></movie>",
+        );
+        let db = d.0.join(".lumen-index");
+
+        let s = scan_indexed(&d.0, &db, &ScanOptions::default());
+        assert_eq!(s.playable().count(), 1, "{:?}", s.files);
+        assert_eq!(s.files[0].parsed.title, "Interstellar (IMAX Edition)");
+    }
+
+    #[test]
+    fn scan_indexed_finds_a_disc_structures_nfo_sibling_next_to_the_folder() {
+        // Kodi's other disc-rip convention: the `.nfo` sits beside the disc structure's folder,
+        // same-named, rather than as `movie.nfo` inside it.
+        let d = TempDir::new("nfo-disc-sibling");
+        d.file("Interstellar (2014)/VIDEO_TS/VTS_01_1.VOB", &[0u8; 1_000_000]);
+        d.file("Interstellar (2014)/VIDEO_TS/VIDEO_TS.IFO", &[0u8; 1_000]);
+        d.file(
+            "Interstellar (2014).nfo",
+            b"<movie><title>Interstellar (IMAX Edition)</title></movie>",
+        );
+        let db = d.0.join(".lumen-index");
+
+        let s = scan_indexed(&d.0, &db, &ScanOptions::default());
+        assert_eq!(s.playable().count(), 1, "{:?}", s.files);
+        assert_eq!(s.files[0].parsed.title, "Interstellar (IMAX Edition)");
+    }
+
+    #[test]
+    fn scan_indexed_overlays_the_sidecar_again_on_an_unchanged_reindex_pass() {
+        // The reconstruction path reads the sidecar on every call, not just the first-probe path --
+        // a second, unchanged `Index::reindex` pass must still produce the overlay.
+        let d = TempDir::new("nfo-persists");
+        d.file("Movie.mkv", &mkv_bytes());
+        d.file("Movie.nfo", b"<movie><title>The Real Title</title></movie>");
+        let db = d.0.join(".lumen-index");
+
+        scan_indexed(&d.0, &db, &ScanOptions::default());
+        let second = scan_indexed(&d.0, &db, &ScanOptions::default());
+        assert_eq!(second.files[0].parsed.title, "The Real Title");
+    }
+
+    #[test]
+    fn read_sidecar_fragment_degrades_gracefully_on_invalid_utf8() {
+        let d = TempDir::new("nfo-invalid-utf8");
+        let mut bytes = b"<movie><title>".to_vec();
+        bytes.push(0xFF);
+        bytes.extend_from_slice(b"</title></movie>");
+        d.file("Movie.nfo", &bytes);
+
+        // Must not panic; the lossy decode replaces the invalid byte, so the tag is still found.
+        // `Movie.mkv` itself need not exist -- `sidecar_nfo_path` only swaps the extension.
+        let fragment = read_sidecar_fragment(&d.0.join("Movie.mkv"))
+            .expect("the sidecar must still be found and read despite the bad byte");
+        assert_eq!(fragment.fields.len(), 1, "{:?}", fragment.fields);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // load_resume_positions / save_resume_updates -- the resume slice's own short lock cycles
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn save_resume_updates_then_load_resume_positions_round_trips_a_saved_position() {
+        let d = TempDir::new("resume-roundtrip");
+        let movie = d.file("Movie.mkv", &mkv_bytes());
+        let db = d.0.join(".lumen-index");
+        run(&d.0, &db).unwrap();
+
+        save_resume_updates(&db, &[(movie.clone(), Some(1_234.5))]).unwrap();
+
+        let positions = load_resume_positions(&db);
+        assert_eq!(positions.get(&movie), Some(&1_234.5), "{positions:?}");
+    }
+
+    #[test]
+    fn save_resume_updates_with_none_clears_a_previously_saved_position() {
+        let d = TempDir::new("resume-clear");
+        let movie = d.file("Movie.mkv", &mkv_bytes());
+        let db = d.0.join(".lumen-index");
+        run(&d.0, &db).unwrap();
+
+        save_resume_updates(&db, &[(movie.clone(), Some(500.0))]).unwrap();
+        assert!(load_resume_positions(&db).contains_key(&movie));
+
+        save_resume_updates(&db, &[(movie.clone(), None)]).unwrap();
+        assert!(
+            !load_resume_positions(&db).contains_key(&movie),
+            "a None update must clear the position, not leave the old one behind"
+        );
+    }
+
+    #[test]
+    fn load_resume_positions_on_a_library_with_no_resume_data_is_empty() {
+        let d = TempDir::new("resume-empty");
+        d.file("Movie.mkv", &mkv_bytes());
+        let db = d.0.join(".lumen-index");
+        run(&d.0, &db).unwrap();
+
+        assert!(load_resume_positions(&db).is_empty());
+    }
+
+    #[test]
+    fn save_resume_updates_is_a_no_op_on_an_empty_slice() {
+        // Must short-circuit before ever touching the lock or the (possibly nonexistent) db file --
+        // a `play` run with `track_resume` off produces no updates, and that must never fail.
+        let d = TempDir::new("resume-noop");
+        let db = d.0.join(".lumen-index");
+
+        assert_eq!(save_resume_updates(&db, &[]), Ok(()));
+        assert!(!db.exists());
+    }
+
+    #[test]
+    fn load_resume_positions_returns_empty_when_the_lock_is_busy() {
+        let d = TempDir::new("resume-load-busy");
+        let movie = d.file("Movie.mkv", &mkv_bytes());
+        let db = d.0.join(".lumen-index");
+        run(&d.0, &db).unwrap();
+        save_resume_updates(&db, &[(movie, Some(42.0))]).unwrap();
+
+        let _held = lock_index(&db).unwrap();
+        assert_eq!(
+            load_resume_positions(&db),
+            BTreeMap::new(),
+            "a busy lock must degrade to no resume data, not block or panic"
+        );
+    }
+
+    #[test]
+    fn save_resume_updates_returns_an_error_when_the_lock_is_busy() {
+        let d = TempDir::new("resume-save-busy");
+        let movie = d.file("Movie.mkv", &mkv_bytes());
+        let db = d.0.join(".lumen-index");
+        run(&d.0, &db).unwrap();
+
+        let _held = lock_index(&db).unwrap();
+        assert!(
+            save_resume_updates(&db, &[(movie, Some(42.0))]).is_err(),
+            "unlike every other indexed-mode fallback, a real save failure must be reported, not swallowed"
+        );
     }
 }
