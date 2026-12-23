@@ -61,13 +61,7 @@ object ContentKey {
             FileInputStream(pfd.fileDescriptor).use { stream ->
                 val channel = stream.channel
                 val buf = ByteArray(CHUNK.toInt())
-                val offsets = if (size <= FULL_READ_THRESHOLD) {
-                    // Read it whole, in chunk-sized steps.
-                    generateSequence(0L) { it + CHUNK }.takeWhile { it < size }.toList()
-                } else {
-                    listOf(0L, size / 2 - CHUNK / 2, size - CHUNK)
-                }
-                for (off in offsets) {
+                for (off in sampleOffsets(size)) {
                     channel.position(off)
                     val want = minOf(CHUNK, size - off).toInt()
                     val n = readFully(stream, buf, want)
