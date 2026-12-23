@@ -375,9 +375,12 @@ CI runs tests, clippy and rustfmt on Linux and Windows for every push, plus the 
 gate. The platform matrix is not decoration: the mpv IPC transport is a Unix socket on one and a
 named pipe on the other, and the environment probe shells out to different tools per OS.
 
-269 tests in this crate (262 unit, 7 integration — the latter start a real `lumen serve` and a real
-DLNA listener and talk to them over real sockets) and 831 across the workspace's `cargo test
---workspace`, doc-tests aside; plus end-to-end runs against real encoded media.
+395 tests in this crate (360 unit, 35 integration — spread across four suites, each driving a real
+compiled `lumen` binary end to end: `remote_serve` over a real TLS pairing to a real mpv, a real
+`lumen serve --dlna` listener in `dlna_serve`, real `ffmpeg`/`ffprobe` remux preflight in
+`local_remux_preflight`, and the CLI's bare-path dispatch in `cli_dispatch`) and 1017 across the
+workspace's `cargo test --workspace`, doc-tests aside; plus end-to-end runs against real encoded
+media.
 
 The Windows binary under Wine (H.264 in Matroska and MP4, MPEG-4 part 2 in AVI, and a deliberately
 corrupt file): five files, four played, one correctly reported as `unrecognized file format`, every

@@ -97,7 +97,7 @@ on hard files. If resources are limited, stopping at Phase 2 or 3 and being exce
 depends on is implemented and tested.
 
 ```bash
-cargo test --workspace     # 863 tests (doc-tests aside), 51 of them in the *_props property suites
+cargo test --workspace     # 1017 tests (doc-tests aside), 52 of them in the *_props property suites
 ci/license-gate.sh         # ADR-0002 licence posture
 python3 conformance/runner/coverage.py
 ```
@@ -106,22 +106,23 @@ python3 conformance/runner/coverage.py
 |---|---|---|
 | [`lumen-model`](crates/lumen-model) | Containers, codecs, streams, colour/HDR, remux carriage rules | 38 |
 | [`lumen-caps`](crates/lumen-caps) | Client and **sink-level** capability model | 9 |
-| [`lumen-playback`](crates/lumen-playback) | **The playback decision ladder** and track auto-selection | 28 + 22 |
+| [`lumen-playback`](crates/lumen-playback) | **The playback decision ladder** and track auto-selection | 35 + 23 |
 | [`lumen-identity`](crates/lumen-identity) | Move-surviving content sketch | 18 |
-| [`lumen-probe`](crates/lumen-probe) | Content sniffing, MKV/MP4 structural analysis, the recovery ladder | 85 + 10 |
+| [`lumen-probe`](crates/lumen-probe) | Content sniffing, MKV/MP4 structural analysis, the recovery ladder | 88 + 10 |
 | [`lumen-match`](crates/lumen-match) | Filename parsing and candidate ranking (research R8) | 41 + 18 |
-| [`lumen-meta`](crates/lumen-meta) | Provider abstraction, artwork selection, field merge with provenance | 38 + 8 |
+| [`lumen-meta`](crates/lumen-meta) | Provider abstraction, artwork selection, field merge with provenance | 50 + 8 |
 | [`lumen-subs`](crates/lumen-subs) | Subtitle acquisition ladder, ASR/translation gating, sync correction | 62 |
-| [`lumen-index`](crates/lumen-index) | Persisted incremental library index and byte-level verification | 43 |
+| [`lumen-index`](crates/lumen-index) | Persisted incremental library index and byte-level verification | 53 |
 | [`lumen-exec`](crates/lumen-exec) | Remux execution engine | 20 |
-| [`lumen-segment`](crates/lumen-segment) | HLS/DASH playlist and segment planning | 34 |
-| [`lumen-discovery`](crates/lumen-discovery) | SSDP responder, DLNA `ContentDirectory`, DIDL-Lite | 40 |
-| [`lumen-play`](crates/lumen-play) | **The runnable thing**: `lumen` CLI, and `lumen serve` — paired TLS remote control, HLS/DASH/VR delivery, DLNA | 278 + 13 |
+| [`lumen-segment`](crates/lumen-segment) | HLS/DASH playlist and segment planning | 42 |
+| [`lumen-discovery`](crates/lumen-discovery) | SSDP responder, DLNA `ContentDirectory`, DIDL-Lite | 49 |
+| [`lumen-play`](crates/lumen-play) | **The runnable thing**: `lumen` CLI, and `lumen serve` — paired TLS remote control, HLS/DASH/VR delivery, DLNA | 360 + 35 |
 
 Where a row reads `a + b`, `a` is the crate's unit tests and `b` its `tests/` suites — the property
-suites (`parse_props` 11, `meta_props` 8, `ladder_props` 22, `probe_props` 10) plus `lumen-match`'s
-corpus and `lumen-play`'s two live-server suites. The rows sum to 805; the other 58 of the 863 belong
-to [`spikes/s1-compositing`](spikes/s1-compositing), a workspace member but not a crate of the core.
+suites (`parse_props` 11, `meta_props` 8, `ladder_props` 23, `probe_props` 10) plus `lumen-match`'s
+corpus and `lumen-play`'s four end-to-end suites (`cli_dispatch`, `dlna_serve`,
+`local_remux_preflight`, `remote_serve`). The rows sum to 959; the other 58 of the 1017 belong to
+[`spikes/s1-compositing`](spikes/s1-compositing), a workspace member but not a crate of the core.
 
 The runnable player and server is [`crates/lumen-play`](crates/lumen-play) — its README covers the
 commands, `lumen serve`, pairing, and what has and has not been verified on real hardware.

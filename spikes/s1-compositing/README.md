@@ -110,7 +110,7 @@ ui/               the composited stage — UNVERIFIED TEMPLATE, see ui/README.md
 ```
 
 The crate has **zero dependencies**, so it builds on a fresh machine with nothing but a Rust
-toolchain. Everything that can be tested without a GPU is tested: 54 tests covering the verdict
+toolchain. Everything that can be tested without a GPU is tested: 58 tests covering the verdict
 logic, the profile parser, the IPC reply parser, the environment warnings, and the report renderers.
 What cannot be tested here is the part that needs a display, which is exactly why this is a spike to
 be run on your own hardware rather than a CI job.
