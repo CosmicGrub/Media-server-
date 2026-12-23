@@ -999,7 +999,8 @@ mod tests {
         d.file("Movie (2020).mkv", &mkv_bytes());
         let db = d.0.join("lib.idx");
 
-        run("scan", &argv(&[d.0.to_str().unwrap(), "--index", db.to_str().unwrap()])).unwrap();
+        let _ =
+            run("scan", &argv(&[d.0.to_str().unwrap(), "--index", db.to_str().unwrap()])).unwrap();
         assert!(db.exists(), "--index must persist the index file it was pointed at");
     }
 
@@ -1010,7 +1011,7 @@ mod tests {
         d.file("Arrival (2016).mkv", &mkv_bytes());
         let json = d.0.join("report.json");
 
-        run(
+        let _ = run(
             "scan",
             &argv(&[
                 d.0.to_str().unwrap(),
@@ -1035,7 +1036,7 @@ mod tests {
         let db = d.0.join("lib.idx");
         let json = d.0.join("report.json");
 
-        run(
+        let _ = run(
             "scan",
             &argv(&[
                 d.0.to_str().unwrap(),
