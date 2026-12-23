@@ -18,6 +18,7 @@ mod dlna;
 mod ffmpegbin;
 mod ffprobebin;
 mod fidelity;
+mod http_util;
 mod ipc;
 mod json;
 mod library_watch;

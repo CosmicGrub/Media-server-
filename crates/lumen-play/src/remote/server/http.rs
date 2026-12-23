@@ -24,9 +24,8 @@ use std::io::{Read, Seek, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use lumen_model::Container;
-
 use super::{ServerContext, TlsStream, contain_within_library, is_timeout};
+use crate::http_util::{content_type_for, parse_range, percent_decode};
 
 /// Bytes accumulated while looking for the end of the request headers (`\r\n\r\n`). A real request's
 /// headers are a few hundred bytes at most; bounding this is what stops a client sending an enormous
@@ -265,28 +264,6 @@ pub(super) fn serve_file(
     }
 }
 
-/// Parses `Range: bytes=START-END` -- the only form a real player sends to seek. `None` for anything
-/// else this does not support: multiple ranges (comma-separated), a unit other than `bytes`, a
-/// syntactically invalid range, or one wholly outside the file -- all of which the caller turns into
-/// 416 rather than guessing at what was meant.
-fn parse_range(header: &str, total_len: u64) -> Option<(u64, u64)> {
-    let spec = header.strip_prefix("bytes=")?;
-    if spec.contains(',') || total_len == 0 {
-        return None;
-    }
-    let (start_s, end_s) = spec.split_once('-')?;
-    let (start, end) = if start_s.is_empty() {
-        // A suffix range: `bytes=-500` means the last 500 bytes.
-        let suffix_len: u64 = end_s.parse().ok()?;
-        (total_len.saturating_sub(suffix_len), total_len - 1)
-    } else {
-        let start: u64 = start_s.parse().ok()?;
-        let end = if end_s.is_empty() { total_len - 1 } else { end_s.parse().ok()? };
-        (start, end)
-    };
-    (start <= end && start < total_len).then_some((start, end.min(total_len - 1)))
-}
-
 fn write_range_not_satisfiable(tls: &mut TlsStream, total_len: u64) {
     let body = "Range Not Satisfiable";
     let head = format!(
@@ -319,60 +296,11 @@ pub(super) fn write_error(tls: &mut TlsStream, code: u16, reason: &str) {
     let _ = tls.write_all(head.as_bytes());
 }
 
-/// A precise `Content-Type` from the container this file was scanned as; falls back to a small
-/// extension-based guess for audio, then the generic octet-stream a player treats as "just try it" --
-/// the same "never refuse, degrade honestly" posture the rest of this codebase already takes rather
-/// than rejecting a file this server has already agreed, via `contain_within_library`, to serve.
-fn content_type_for(container: Option<Container>, ext: Option<&str>) -> &'static str {
-    match container {
-        Some(Container::Matroska) => "video/x-matroska",
-        Some(Container::WebM) => "video/webm",
-        Some(Container::Mp4 | Container::FragmentedMp4) => "video/mp4",
-        Some(Container::MpegTs) => "video/mp2t",
-        Some(Container::MpegPs) => "video/mpeg",
-        Some(Container::Avi) => "video/x-msvideo",
-        Some(Container::Asf) => "video/x-ms-asf",
-        Some(Container::Flv) => "video/x-flv",
-        Some(Container::Ogg) => "video/ogg",
-        _ => match ext.map(str::to_ascii_lowercase).as_deref() {
-            Some("mp3") => "audio/mpeg",
-            Some("flac") => "audio/flac",
-            Some("aac") => "audio/aac",
-            Some("wav") => "audio/wav",
-            Some("m4a") => "audio/mp4",
-            _ => "application/octet-stream",
-        },
-    }
-}
-
 fn query_param(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
         (k == key).then(|| percent_decode(v))
     })
-}
-
-/// Decodes `%XX` escapes. Bounded and total: a malformed escape (a stray `%`, non-hex digits, one
-/// truncated at the end of the string) is passed through literally rather than panicking or dropping
-/// bytes, the same "unknown is not fatal" stance every other parser in this workspace takes.
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(byte) = u8::from_str_radix(hex, 16)
-        {
-            out.push(byte);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -407,63 +335,10 @@ mod tests {
     }
 
     #[test]
-    fn percent_decoding_handles_spaces_and_leaves_a_bad_escape_literal() {
-        assert_eq!(percent_decode("a%20b"), "a b");
-        assert_eq!(percent_decode("no-escapes"), "no-escapes");
-        assert_eq!(
-            percent_decode("bad%"),
-            "bad%",
-            "a truncated escape passes through, not a panic"
-        );
-        assert_eq!(percent_decode("bad%zz"), "bad%zz", "non-hex digits pass through literally");
-    }
-
-    #[test]
     fn query_param_finds_the_right_key_among_several() {
         assert_eq!(query_param("a=1&token=abc&b=2", "token").as_deref(), Some("abc"));
         assert_eq!(query_param("a=1", "token"), None);
         assert_eq!(query_param("", "token"), None);
-    }
-
-    #[test]
-    fn a_plain_range_is_parsed() {
-        assert_eq!(parse_range("bytes=0-499", 1000), Some((0, 499)));
-        assert_eq!(parse_range("bytes=500-", 1000), Some((500, 999)), "open-ended means to EOF");
-    }
-
-    #[test]
-    fn a_suffix_range_means_the_last_n_bytes() {
-        assert_eq!(parse_range("bytes=-100", 1000), Some((900, 999)));
-        // A suffix longer than the whole file is clamped to the start, not rejected.
-        assert_eq!(parse_range("bytes=-5000", 1000), Some((0, 999)));
-    }
-
-    #[test]
-    fn a_range_past_the_end_of_a_shrunk_end_is_clamped_not_rejected() {
-        assert_eq!(parse_range("bytes=0-999999", 1000), Some((0, 999)));
-    }
-
-    #[test]
-    fn invalid_ranges_are_refused_rather_than_guessed_at() {
-        assert_eq!(parse_range("bytes=500-100", 1000), None, "start after end");
-        assert_eq!(parse_range("bytes=1000-1500", 1000), None, "start at/past EOF");
-        assert_eq!(
-            parse_range("bytes=0-10,20-30", 1000),
-            None,
-            "multi-range is refused, not truncated"
-        );
-        assert_eq!(parse_range("items=0-10", 1000), None, "wrong unit");
-        assert_eq!(parse_range("bytes=abc-def", 1000), None);
-        assert_eq!(parse_range("bytes=0-100", 0), None, "nothing to range over in an empty file");
-    }
-
-    #[test]
-    fn content_type_prefers_the_scanned_container_over_the_extension() {
-        assert_eq!(content_type_for(Some(Container::Matroska), Some("mkv")), "video/x-matroska");
-        assert_eq!(content_type_for(Some(Container::WebM), Some("mkv")), "video/webm");
-        assert_eq!(content_type_for(None, Some("mp3")), "audio/mpeg");
-        assert_eq!(content_type_for(None, Some("flac")), "audio/flac");
-        assert_eq!(content_type_for(None, None), "application/octet-stream");
     }
 
     #[test]
