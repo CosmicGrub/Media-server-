@@ -231,15 +231,27 @@ class RemoteViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun togglePlayPause() {
-        viewModelScope.launch { client.toggle() }
+        viewModelScope.launch {
+            client.toggle().onFailure {
+                _state.value = _state.value.copy(error = "could not toggle playback: ${it.message}")
+            }
+        }
     }
 
     fun seek(positionMs: Long) {
-        viewModelScope.launch { client.seek(positionMs) }
+        viewModelScope.launch {
+            client.seek(positionMs).onFailure {
+                _state.value = _state.value.copy(error = "could not seek: ${it.message}")
+            }
+        }
     }
 
     fun setVolume(level: Int) {
-        viewModelScope.launch { client.setVolume(level) }
+        viewModelScope.launch {
+            client.setVolume(level).onFailure {
+                _state.value = _state.value.copy(error = "could not set volume: ${it.message}")
+            }
+        }
     }
 
     /** Disconnects and forgets the saved server — the deliberate "log out" action, distinct from a
