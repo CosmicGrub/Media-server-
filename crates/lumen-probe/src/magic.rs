@@ -175,9 +175,16 @@ fn sniff_isobmff(head: &[u8]) -> Option<Candidate> {
                 evidence: "ISOBMFF ftyp, QuickTime brand",
             });
         }
-        // Compatible brands live from offset 16 onward, but a truncated header may not reach it —
-        // `head` is only guaranteed to be 12 bytes here, so this must not index blindly.
-        let compatible = head.get(16..).unwrap_or(&[]);
+        // Compatible brands live from offset 16 onward, up to this box's own declared end -- not
+        // just wherever `head` happens to run out. Without the box-size bound, a small `ftyp` box
+        // (one with few or no compatible brands) immediately followed by the next top-level box in
+        // the same read buffer would have that *next* box's leading bytes scanned as if they were
+        // this one's compatible-brand list, a coincidental 4-byte match away from mislabelling an
+        // ordinary MP4 as fragmented. `0` is ISOBMFF's own "box extends to EOF" convention, which
+        // `head`'s own length is already the least upper bound for.
+        let box_size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        let box_end = if box_size == 0 { head.len() } else { box_size.min(head.len()) };
+        let compatible = head.get(16..box_end).unwrap_or(&[]);
         let fragmented = FRAGMENTED_BRANDS.iter().any(|b| brand == b.as_slice())
             || box_type == b"styp"
             || compatible
@@ -338,6 +345,32 @@ mod tests {
         seg.extend_from_slice(b"stypmsdh");
         seg.extend_from_slice(&[0u8; 16]);
         assert_eq!(best(&seg), Container::FragmentedMp4);
+    }
+
+    #[test]
+    fn the_compatible_brand_scan_never_reads_past_this_boxs_own_declared_end() {
+        // A 20-byte ftyp box (size+type+major_brand+minor_version+one compatible brand, "mp41",
+        // itself not fragmented) immediately followed in the same read buffer by four bytes that
+        // happen to spell a fragmented brand, "iso6" -- standing in for whatever actually comes
+        // next (the following top-level box's own size field, say). Scanning past this box's own
+        // declared end would read those four bytes as if they were one more of its compatible
+        // brands and mislabel an ordinary MP4 as fragmented over a coincidental 4-byte match.
+        let mut head = vec![0, 0, 0, 20];
+        head.extend_from_slice(b"ftypisom");
+        head.extend_from_slice(b"\0\0\0\0mp41");
+        head.extend_from_slice(b"iso6");
+        assert_eq!(best(&head), Container::Mp4);
+    }
+
+    #[test]
+    fn a_compatible_brand_within_this_boxs_own_bounds_is_still_found() {
+        // The same shape as above, except the fragmented brand sits inside the box's own declared
+        // size (24 bytes, covering both compatible-brand slots) -- the bound must not cut this one
+        // off either.
+        let mut head = vec![0, 0, 0, 24];
+        head.extend_from_slice(b"ftypisom");
+        head.extend_from_slice(b"\0\0\0\0mp41iso6");
+        assert_eq!(best(&head), Container::FragmentedMp4);
     }
 
     #[test]
