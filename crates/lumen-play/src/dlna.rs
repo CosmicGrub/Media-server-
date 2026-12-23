@@ -89,6 +89,15 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// than discovered mid-read like the header case.
 const MAX_BODY_BYTES: usize = 64 * 1024;
 
+/// Same value as [`HEADER_READ_TIMEOUT`], reused rather than duplicated: a SOAP body this small
+/// (see [`MAX_BODY_BYTES`]) warrants exactly the same total-time budget as the header phase. Unlike
+/// the header loop, the body loop used to check only each individual `read()` against the socket's
+/// own read timeout, with no overall deadline across the whole loop -- a peer trickling one byte in
+/// just under that timeout, repeated, could keep `handle_connection`'s thread tied up far longer
+/// than any real client ever needs, never tripping a single read's own timeout. This closes that
+/// gap the same way the header loop already closes it for itself.
+const BODY_READ_TIMEOUT: Duration = HEADER_READ_TIMEOUT;
+
 /// The MIME types this server can source, advertised via `ConnectionManager#GetProtocolInfo` --
 /// exactly [`content_type_for`]'s own range, so this list can never claim a format the actual
 /// streaming handler does not serve.
@@ -590,20 +599,49 @@ fn handle_connection(mut tcp: TcpStream, ctx: &DlnaContext) {
         write_error(&mut tcp, 413, "Payload Too Large");
         return;
     }
-    let mut body = pending[header_end..].to_vec();
+    let Some(body) = read_body(
+        &mut tcp,
+        pending[header_end..].to_vec(),
+        content_length,
+        Instant::now() + BODY_READ_TIMEOUT,
+    ) else {
+        return;
+    };
+
+    route(&mut tcp, &req, &body, ctx);
+}
+
+/// Reads the rest of a SOAP body whose first bytes (`initial` -- whatever `handle_connection`'s own
+/// header-read loop already buffered past the header boundary) are already in hand, up to
+/// `content_length` bytes total, bounded by `deadline` the same way the header-read loop above is
+/// bounded by its own -- see [`BODY_READ_TIMEOUT`]'s doc for why an overall deadline, not just each
+/// individual `read()`'s own socket timeout, is what closes the slowloris-style gap a peer trickling
+/// data could otherwise exploit. A free function (not inlined into `handle_connection`) so a test can
+/// drive it directly with a `deadline` far shorter than the real [`BODY_READ_TIMEOUT`], without
+/// having to wait out that real duration to prove the deadline is actually enforced.
+///
+/// `None` if `content_length` is never reached before either bound trips or the peer closes the
+/// connection.
+fn read_body(
+    tcp: &mut TcpStream,
+    initial: Vec<u8>,
+    content_length: usize,
+    deadline: Instant,
+) -> Option<Vec<u8>> {
+    let mut body = initial;
+    let mut chunk = [0u8; 4096];
     while body.len() < content_length {
-        if body.len() > MAX_BODY_BYTES {
-            return;
+        if body.len() > MAX_BODY_BYTES || Instant::now() >= deadline {
+            return None;
         }
         match tcp.read(&mut chunk) {
-            Ok(0) => return,
+            Ok(0) => return None,
             Ok(n) => body.extend_from_slice(&chunk[..n]),
-            Err(_) => return,
+            Err(_) => return None,
         }
     }
     body.truncate(content_length);
-
-    route(&mut tcp, &req, &body, ctx);
+    Some(body)
 }
 
 fn route(tcp: &mut TcpStream, req: &HttpRequest, body: &[u8], ctx: &DlnaContext) {
@@ -1842,6 +1880,47 @@ mod tests {
         drop(server_stream);
         let response = reader.join().unwrap();
         assert!(response.contains("<errorCode>401</errorCode>"), "{response}");
+    }
+
+    #[test]
+    fn read_body_gives_up_at_the_deadline_even_though_every_individual_read_keeps_succeeding() {
+        // The slowloris-style gap this guards against: a peer trickling a few bytes at a time, each
+        // chunk arriving quickly enough that no single `read()` ever times out on its own, could
+        // keep a connection (and the thread serving it) alive indefinitely before this deadline
+        // existed -- nothing but `content_length` ever being reached would end the loop. `deadline`
+        // is set far shorter than the real `BODY_READ_TIMEOUT` here specifically so proving that
+        // does not require waiting out ten real seconds.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            // Declares far more body than `content_length` below will ever see delivered, and far
+            // more than the handful of chunks this sends -- the loop must still be waiting on more
+            // when the deadline trips, not have already satisfied `content_length` on its own.
+            for _ in 0..20 {
+                if stream.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let (mut server_stream, _) = listener.accept().unwrap();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(150);
+        let result = read_body(&mut server_stream, Vec::new(), 1_000, deadline);
+        let elapsed = started.elapsed();
+
+        assert!(result.is_none(), "content_length was never reached; must not return a body");
+        // Each individual send (20ms apart) is nowhere near a timeout on its own -- only the
+        // explicit deadline check between reads can be what ends this before all 20 chunks (400ms
+        // total) are sent.
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "took {elapsed:?}, longer than the writer's own full send schedule would need; the \
+             deadline does not appear to have been enforced at all"
+        );
+        let _ = writer.join();
     }
 
     #[test]
