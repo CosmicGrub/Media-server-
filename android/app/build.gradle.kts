@@ -9,12 +9,10 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        // Distinct from the shared-development build (`dev.lumen.player`) on purpose: this is the
-        // `device/galaxy-z-fold-5` fork, and a divergent applicationId is what lets it install
-        // side-by-side with the mainline build and with the other device forks on the same phone,
-        // rather than fighting over one signature/package slot the way `applicationIdSuffix` does
-        // for debug builds within a single source tree.
-        applicationId = "dev.lumen.player.fold5"
+        // No applicationId override here -- it defaults to `namespace` (`dev.lumen.player`), which
+        // is exactly what the `mainline` flavor below should ship as. `fold5`'s own
+        // `applicationIdSuffix` is what makes that build distinct and installable side-by-side.
+        //
         // 24 covers everything still receiving updates while keeping the modern MediaCodec surface.
         // A Fold 5 runs 34+, so nothing here is constrained by the floor.
         minSdk = 24
@@ -63,6 +61,28 @@ android {
             // Signed with the debug key so `assembleRelease` produces something installable without
             // a keystore. Swap in a real signing config before this is ever distributed.
             signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+
+    // Two genuinely distinct builds from the same source, not two release tags wrapping one build
+    // under different names: `.github/workflows/android.yml` publishes both `mainline` and `fold5`
+    // under separate rolling releases, and each one's own notes claim a divergent applicationId --
+    // which was false before this flavor dimension existed, since there was only ever one variant to
+    // build (`fold5`'s own hardcoded `applicationId`, shipped under both tags unchanged).
+    flavorDimensions += "device"
+    productFlavors {
+        // The shared-development build. No suffix, no overrides -- `dev.lumen.player`, matching
+        // `namespace` exactly, and the "Lumen" default from `res/values/strings.xml`.
+        create("mainline") {
+            dimension = "device"
+        }
+        // The `device/galaxy-z-fold-5` fork's own build (see DEVICE.md) -- its applicationId has to
+        // diverge from `mainline`'s, or the two cannot install side-by-side on the same phone, which
+        // is the entire point of publishing them as separate releases in the first place.
+        create("fold5") {
+            dimension = "device"
+            applicationIdSuffix = ".fold5"
+            resValue("string", "app_name", "Lumen (Fold 5)")
         }
     }
 

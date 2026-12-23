@@ -133,17 +133,18 @@ Do not report success from a clean compile. A build that produces a file nobody 
 broken manifest reaches a device.
 
 ```bash
-# Build
+# Build — both flavors (mainline + this fork's own fold5), each in debug and release
 cd android && ./gradlew assembleDebug assembleRelease
 
-# Inspect — a passing build tells you nothing about ABI packaging
+# Inspect — a passing build tells you nothing about ABI packaging. fold5 shown; mainline is the
+# same path with mainline in place of fold5.
 BT=$ANDROID_HOME/build-tools/35.0.0
-$BT/aapt2 dump badging app/build/outputs/apk/release/app-release.apk \
+$BT/aapt2 dump badging app/build/outputs/apk/fold5/release/app-fold5-release.apk \
   | grep -E "package:|targetSdkVersion|native-code"
-$BT/apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk
+$BT/apksigner verify --print-certs app/build/outputs/apk/fold5/release/app-fold5-release.apk
 
 # Install
-adb install -r app/build/outputs/apk/release/app-release.apk
+adb install -r app/build/outputs/apk/fold5/release/app-fold5-release.apk
 adb logcat -s LumenTest:V AndroidRuntime:E
 ```
 

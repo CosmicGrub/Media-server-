@@ -26,7 +26,10 @@ FOLDABLE=0
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="$ROOT/walkthrough"
 PROBE="$ROOT/../lumen-probe.mp4"
-APK="$ROOT/apks/debug/app-debug.apk"
+# The fold5 flavor specifically: this script is only ever invoked with that flavor's package id
+# (dev.lumen.player.fold5.debug), and app/build.gradle.kts's product flavors put its debug APK
+# under a flavor-named subdirectory, not the bare apks/debug/ this used to be.
+APK="$ROOT/apks/fold5/debug/app-fold5-debug.apk"
 
 mkdir -p "$OUT"
 say() { printf '\033[36m%s\033[0m\n' "$*"; }

@@ -75,34 +75,44 @@ jobs:
 
       # Fast, no emulator: the posture decision and the formatting helpers are free functions over
       # primitives precisely so they can be checked here, in seconds, on every push.
+      #
+      # Both flavors named explicitly rather than via the `test` aggregate: same source, so this is
+      # not about catching flavor-specific regressions, just avoiding a silent drop back to one
+      # flavor's coverage if a future rename changes what an unqualified aggregate happens to match.
       - name: Unit tests
-        run: ./gradlew --no-daemon testDebugUnitTest
+        run: ./gradlew --no-daemon testMainlineDebugUnitTest testFold5DebugUnitTest
 
+      # `assembleDebug`/`assembleRelease` are still valid aggregate tasks with the `mainline`/`fold5`
+      # product flavors below -- each builds every flavor's variant of that build type, landing both
+      # APKs under app/build/outputs/apk/<flavor>/<buildType>/.
       - name: Build debug APK
         run: ./gradlew --no-daemon assembleDebug
 
       - name: Build release APK
         run: ./gradlew --no-daemon assembleRelease
 
-      # Proof the APK is structurally sound and targets what it claims. A build that produces a file
-      # nobody checked is how a broken manifest reaches a device.
-      - name: Inspect the APK
+      # Proof the APKs are structurally sound, target what they claim, and -- the thing this step
+      # exists to catch -- are not secretly the same build under two names. A build that produces a
+      # file nobody checked is how a broken manifest reaches a device.
+      - name: Inspect the APKs
         run: |
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          APK=app/build/outputs/apk/release/app-release.apk
-          echo "=== badging ==="
-          "$BT/aapt2" dump badging "$APK" > badging.txt
-          grep -E "package:|sdkVersion|targetSdkVersion|native-code|application-label" badging.txt || true
-          echo "=== signature ==="
-          "$BT/apksigner" verify --print-certs "$APK" | head -5
+          for APK in app/build/outputs/apk/mainline/release/app-mainline-release.apk \
+                     app/build/outputs/apk/fold5/release/app-fold5-release.apk; do
+            echo "=== badging: $APK ==="
+            "$BT/aapt2" dump badging "$APK" > badging.txt
+            grep -E "package:|sdkVersion|targetSdkVersion|native-code|application-label" badging.txt || true
+            echo "=== signature: $APK ==="
+            "$BT/apksigner" verify --print-certs "$APK" | head -5
+          done
           echo "=== size ==="
-          ls -lh app/build/outputs/apk/*/*.apk
+          ls -lh app/build/outputs/apk/*/*/*.apk
 
       - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
           name: lumen-android-apk
-          path: android/app/build/outputs/apk/*/*.apk
+          path: android/app/build/outputs/apk/**/*.apk
           if-no-files-found: error
           retention-days: 30
 
@@ -153,7 +163,11 @@ jobs:
           path: apks
 
       # Named for a human reading a download list on a phone, where the build directory structure
-      # that produced them is invisible and `app-release.apk` says nothing about what it is.
+      # that produced them is invisible and `app-mainline-release.apk` says nothing about what it is.
+      #
+      # The `mainline` flavor specifically -- see app/build.gradle.kts -- is what makes this build
+      # genuinely distinct from the `fold5` one published below, not just the same bits under a
+      # different tag: applicationId `dev.lumen.player`, not `dev.lumen.player.fold5`.
       #
       # The names carry no commit hash on purpose. A rolling release wants one permanent URL, so the
       # asset name has to stay put and `--clobber` has to be able to replace it; a hash in the name
@@ -164,8 +178,8 @@ jobs:
         run: |
           set -euo pipefail
           SHORT="${GITHUB_SHA::7}"
-          cp apks/release/app-release.apk lumen.apk
-          cp apks/debug/app-debug.apk lumen-debug.apk
+          cp apks/mainline/release/app-mainline-release.apk lumen.apk
+          cp apks/mainline/debug/app-mainline-debug.apk lumen-debug.apk
           echo "short=$SHORT" >> "$GITHUB_OUTPUT"
           ls -lh lumen.apk lumen-debug.apk
 
@@ -176,6 +190,9 @@ jobs:
         run: |
           set -euo pipefail
           NOTES="Rolling build of \`${GITHUB_REF_NAME}\` at \`${SHORT}\`.
+
+          The shared-development build -- applicationId \`dev.lumen.player\`. Installs side-by-side
+          with the Fold 5 fork's own build, which uses \`dev.lumen.player.fold5\` instead.
 
           **Sideload straight from the phone:** open this page in the phone's browser, tap
           \`lumen.apk\`, and allow installation from that browser when Android asks.
@@ -258,8 +275,8 @@ jobs:
         run: |
           set -euo pipefail
           SHORT="${GITHUB_SHA::7}"
-          cp apks/release/app-release.apk lumen.apk
-          cp apks/debug/app-debug.apk lumen-debug.apk
+          cp apks/fold5/release/app-fold5-release.apk lumen.apk
+          cp apks/fold5/debug/app-fold5-debug.apk lumen-debug.apk
           echo "short=$SHORT" >> "$GITHUB_OUTPUT"
           ls -lh lumen.apk lumen-debug.apk
 
@@ -421,7 +438,13 @@ jobs:
           # `cd android` is load-bearing: the emulator-runner action runs `script` from the
           # repository root and does NOT inherit the job's `defaults.run.working-directory`, so a
           # bare `./gradlew` fails with "not found" after the emulator has already booted.
-          script: cd android && ./gradlew --no-daemon connectedDebugAndroidTest -PemulatorAbi=x86_64
+          #
+          # `mainline`, not the bare (now ambiguous) `connectedDebugAndroidTest`: this is the generic
+          # on-device check, run on a plain `pixel_6` profile, not the Fold-5-profiled walkthrough
+          # job below -- and since `fold5` differs from `mainline` only in applicationId and app
+          # name (see app/build.gradle.kts), running both flavors' instrumented tests here would
+          # double this job's runtime for zero additional coverage.
+          script: cd android && ./gradlew --no-daemon connectedMainlineDebugAndroidTest -PemulatorAbi=x86_64
 
       - name: Upload on-device test report
         if: always()

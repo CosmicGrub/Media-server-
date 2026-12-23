@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Lumen (Fold 5)</string>
+    <!-- The mainline default. The `fold5` product flavor overrides this (see app/build.gradle.kts)
+         so the two APKs are actually distinguishable once installed side by side, the same way
+         their applicationIds already are. -->
+    <string name="app_name">Lumen</string>
 </resources>

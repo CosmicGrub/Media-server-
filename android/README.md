@@ -21,12 +21,14 @@ for continuing this work in a fresh session.
 
 **Option 1 — CI builds it for you** (no Android Studio needed):
 
-Push this branch. `.github/workflows/android.yml` builds debug and release APKs on a GitHub runner,
-inspects them with `aapt2` and `apksigner`, and uploads both as a run artifact called
-`lumen-android-apk`. Download it from the Actions tab, unzip, and install:
+Push this branch. `.github/workflows/android.yml` builds debug and release APKs for both the
+`mainline` flavor (applicationId `dev.lumen.player`) and this fork's own `fold5` flavor
+(`dev.lumen.player.fold5`) on a GitHub runner, inspects them with `aapt2` and `apksigner`, and
+uploads all four as a run artifact called `lumen-android-apk`. Download it from the Actions tab,
+unzip, and install the one you want — e.g. the Fold 5 build:
 
 ```bash
-adb install -r app-release.apk
+adb install -r app-fold5-release.apk
 ```
 
 Or copy the APK to the phone and open it — Android will prompt to allow installing from that source.
@@ -35,7 +37,7 @@ Or copy the APK to the phone and open it — Android will prompt to allow instal
 
 ```bash
 cd android
-./gradlew assembleDebug            # -> app/build/outputs/apk/debug/app-debug.apk
+./gradlew assembleDebug            # -> app/build/outputs/apk/{mainline,fold5}/debug/app-*-debug.apk
 ```
 
 The Gradle wrapper is committed and pinned to 8.11.1. Android Studio Ladybug or newer opens the

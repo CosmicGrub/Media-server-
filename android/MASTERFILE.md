@@ -498,10 +498,14 @@ as far as Android is concerned. Back it up somewhere you would not lose.
 
 ### Building
 
+Two product flavors build side by side -- `mainline` (`dev.lumen.player`, the shared-development
+build) and `fold5` (`dev.lumen.player.fold5`, this fork's own) -- see `app/build.gradle.kts`. The
+Fold 5 is this fork's own device, so everything below uses `fold5`.
+
 ```bash
 cd android
-./gradlew assembleDebug      # app/build/outputs/apk/debug/app-debug.apk
-./gradlew assembleRelease    # app/build/outputs/apk/release/app-release.apk
+./gradlew assembleDebug      # app/build/outputs/apk/fold5/debug/app-fold5-debug.apk (+ mainline/)
+./gradlew assembleRelease    # app/build/outputs/apk/fold5/release/app-fold5-release.apk (+ mainline/)
 ```
 
 ### Installing on the Fold 5
@@ -509,8 +513,8 @@ cd android
 ```bash
 # Settings > About phone > Software information > tap "Build number" 7x
 # then Settings > Developer options > USB debugging
-adb devices                       # confirm the device, accept the prompt on the phone
-adb install -r app-release.apk    # -r replaces an existing install
+adb devices                             # confirm the device, accept the prompt on the phone
+adb install -r app-fold5-release.apk    # -r replaces an existing install
 ```
 
 Wireless, which is easier with a folding device on a desk:
@@ -518,7 +522,7 @@ Wireless, which is easier with a folding device on a desk:
 ```bash
 adb pair <ip>:<port>              # Developer options > Wireless debugging > Pair with code
 adb connect <ip>:<port>
-adb install -r app-release.apk
+adb install -r app-fold5-release.apk
 ```
 
 Without a computer: copy the APK to the phone, open it in Files, and allow installing from that
@@ -552,8 +556,9 @@ adb install -r lumen.apk
 
 ```bash
 BT=$ANDROID_HOME/build-tools/35.0.0
-$BT/aapt2 dump badging app-release.apk | grep -E "package:|sdkVersion|targetSdkVersion|native-code"
-$BT/apksigner verify --print-certs --verbose app-release.apk
+$BT/aapt2 dump badging app-fold5-release.apk \
+  | grep -E "package:|sdkVersion|targetSdkVersion|native-code"
+$BT/apksigner verify --print-certs --verbose app-fold5-release.apk
 ```
 
 Check `native-code: 'arm64-v8a'` — a missing ABI means the `.so` files did not get packaged, which
