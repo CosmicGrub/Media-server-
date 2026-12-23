@@ -116,6 +116,10 @@ pub enum HlsExecError {
     /// `ffmpeg` exited successfully and wrote a playlist, but no segment files with the expected
     /// extension are sitting next to it -- an empty or absurdly short source, most likely.
     NoSegmentsProduced,
+    /// An `Fmp4` job exited successfully and produced real segments, but the fixed-name init segment
+    /// they all depend on is missing or empty -- see [`execute`]'s own doc comment on why this is
+    /// checked separately from a segment's own presence check.
+    InitSegmentMissing,
 }
 
 impl std::fmt::Display for HlsExecError {
@@ -127,6 +131,7 @@ impl std::fmt::Display for HlsExecError {
             }
             Self::PlaylistMissing => write!(f, "ffmpeg did not write the expected playlist file"),
             Self::NoSegmentsProduced => write!(f, "no segment files were produced"),
+            Self::InitSegmentMissing => write!(f, "the fMP4 init segment is missing or empty"),
         }
     }
 }
@@ -146,8 +151,29 @@ impl std::error::Error for HlsExecError {}
 /// verification -- an HLS playlist is plain text `lumen_probe::sniff` has no signature for, and
 /// checking every individual segment's own bytes beyond "exists and is non-empty" is real, separate
 /// future work.
+///
+/// An `Fmp4` job gets one more check the reasoning above does not already cover: unlike a segment,
+/// which is only ever trusted through the playlist's own `#EXTINF` reference to its number, the init
+/// segment is a single fixed name (`INIT_SEGMENT_FILENAME`) every fmp4 run writes under, and the new
+/// playlist always points at that same name regardless of whether this run actually rewrote it. A
+/// run whose segments all land correctly but whose init segment write silently fails would otherwise
+/// go on serving whatever stale `init.mp4` a prior, differently-encoded job into the same
+/// `output_dir` left behind, under the new playlist's own name -- exactly the leftover-output_dir
+/// risk this function's segment check already guards against, just with no playlist entry to check
+/// it against, and with no segment *number* to tell a prior job's leftover apart from this run's own
+/// output the way a stale `seg_0000N` past this run's own count can be. Removing whatever sits under
+/// that fixed name before `ffmpeg` ever runs (below) closes that gap directly: afterward, "present
+/// and non-empty" *does* mean "written by this run", the same guarantee a segment gets from its own
+/// playlist entry.
 pub fn execute(job: &HlsSegmentJob, ffmpeg_bin: &Path) -> Result<HlsExecOutcome, HlsExecError> {
     let args = build_command(job);
+
+    // See this function's own doc comment above: removed first so that a run which fails to
+    // (re)write it is caught by the presence check below instead of silently inheriting a stale
+    // survivor from an earlier, differently-encoded job that shared this `output_dir`.
+    if job.format == SegmentFormat::Fmp4 {
+        let _ = std::fs::remove_file(job.output_dir.join(INIT_SEGMENT_FILENAME));
+    }
 
     let start = Instant::now();
     let output =
@@ -179,6 +205,13 @@ pub fn execute(job: &HlsSegmentJob, ffmpeg_bin: &Path) -> Result<HlsExecOutcome,
             // serves what it hasn't confirmed is real, the same posture as every other missing-file
             // case in this module.
             _ => return Err(HlsExecError::NoSegmentsProduced),
+        }
+    }
+
+    if job.format == SegmentFormat::Fmp4 {
+        match std::fs::metadata(job.output_dir.join(INIT_SEGMENT_FILENAME)) {
+            Ok(m) if m.len() > 0 => {}
+            _ => return Err(HlsExecError::InitSegmentMissing),
         }
     }
 
@@ -345,6 +378,94 @@ mod tests {
             outcome.segment_count, 1,
             "segment_count must reflect the playlist's own single EXTINF entry, not the 3 .ts files \
              (2 of them stale) actually sitting in output_dir"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_fmp4_job_whose_init_segment_never_landed_is_reported_as_such() {
+        let _guard = crate::test_support::SCRIPT_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+
+        let dir = std::env::temp_dir()
+            .join(format!("lumen-segment-fake-ffmpeg-hls-no-init-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        // Writes a genuinely complete playlist and segment, exactly as a healthy run would, but
+        // never writes `init.mp4` at all -- the gap this test exists to catch: before the check this
+        // commit adds, a real segment and a real playlist were enough for `execute()` to report
+        // success even though the client has nothing to decode either one against.
+        let fake_ffmpeg = dir.join("ffmpeg");
+        crate::test_support::write_executable_script(
+            &fake_ffmpeg,
+            "#!/bin/sh\n\
+             for a in \"$@\"; do last=\"$a\"; done\n\
+             dir=$(dirname \"$last\")\n\
+             printf x > \"$dir/seg_00000.m4s\"\n\
+             printf '#EXTM3U\\n#EXTINF:6.0,\\nseg_00000.m4s\\n#EXT-X-ENDLIST\\n' > \"$last\"\n\
+             exit 0\n",
+        );
+
+        let job = HlsSegmentJob {
+            source: dir.join("in.mkv"),
+            output_dir: out_dir,
+            playlist_name: "stream.m3u8".into(),
+            segment_seconds: 6,
+            format: SegmentFormat::Fmp4,
+        };
+        let err = execute(&job, &fake_ffmpeg).unwrap_err();
+        assert!(
+            matches!(err, HlsExecError::InitSegmentMissing),
+            "a real segment and playlist must not be enough to call this a success when the init \
+             segment every one of them depends on never landed: {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stale_init_segment_from_an_unrelated_prior_job_is_removed_before_the_run_not_inherited() {
+        // Exactly the scenario the finding this fix addresses describes: a reused `output_dir`
+        // already carries an `init.mp4` from a differently-encoded prior job. If this run's `ffmpeg`
+        // then failed to rewrite it (simulated here by a fake `ffmpeg` that never does), inheriting
+        // the stale survivor and reporting success would hand every client an init segment that does
+        // not describe the segments it is now paired with. The pre-run removal this fix adds must
+        // turn that into a reported failure instead.
+        let _guard = crate::test_support::SCRIPT_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+
+        let dir = std::env::temp_dir()
+            .join(format!("lumen-segment-fake-ffmpeg-hls-stale-init-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(out_dir.join(INIT_SEGMENT_FILENAME), b"stale-bytes-from-a-prior-job")
+            .unwrap();
+
+        let fake_ffmpeg = dir.join("ffmpeg");
+        crate::test_support::write_executable_script(
+            &fake_ffmpeg,
+            "#!/bin/sh\n\
+             for a in \"$@\"; do last=\"$a\"; done\n\
+             dir=$(dirname \"$last\")\n\
+             printf x > \"$dir/seg_00000.m4s\"\n\
+             printf '#EXTM3U\\n#EXTINF:6.0,\\nseg_00000.m4s\\n#EXT-X-ENDLIST\\n' > \"$last\"\n\
+             exit 0\n",
+        );
+
+        let job = HlsSegmentJob {
+            source: dir.join("in.mkv"),
+            output_dir: out_dir,
+            playlist_name: "stream.m3u8".into(),
+            segment_seconds: 6,
+            format: SegmentFormat::Fmp4,
+        };
+        let err = execute(&job, &fake_ffmpeg).unwrap_err();
+        assert!(
+            matches!(err, HlsExecError::InitSegmentMissing),
+            "a stale init segment left over from an unrelated prior job must never be reported as \
+             this run's own output: {err:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -205,6 +205,7 @@ enum HlsGenError {
     NonZeroExit(String),
     PlaylistMissing,
     NoSegmentsProduced,
+    InitSegmentMissing,
     TimedOut,
     /// The helper thread that runs `execute()` ended without ever sending a result -- almost
     /// certainly a panic inside `execute()` itself -- distinct from [`Self::TimedOut`] so a worker
@@ -233,6 +234,11 @@ fn write_gen_error(tls: &mut TlsStream, err: &HlsGenError) {
             500,
             "ffmpeg exited successfully but produced no segments".into(),
             "no output segments were produced for this source",
+        ),
+        HlsGenError::InitSegmentMissing => (
+            500,
+            "ffmpeg exited successfully but the fMP4 init segment is missing or empty".into(),
+            "segmenting failed",
         ),
         HlsGenError::TimedOut => (
             500,
@@ -308,6 +314,7 @@ fn ensure_ready(
                 HlsExecError::NonZeroExit { stderr, .. } => HlsGenError::NonZeroExit(stderr),
                 HlsExecError::PlaylistMissing => HlsGenError::PlaylistMissing,
                 HlsExecError::NoSegmentsProduced => HlsGenError::NoSegmentsProduced,
+                HlsExecError::InitSegmentMissing => HlsGenError::InitSegmentMissing,
             });
         }
         // The helper thread's ffmpeg child may still be running and writing into `tmp_dir` here —
