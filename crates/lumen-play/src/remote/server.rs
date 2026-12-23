@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::ipc::{self, Mpv};
 use crate::reindex::{self, INDEX_LOCK_WAIT};
@@ -64,6 +64,18 @@ const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// arrive -- pinning this thread's CPU core and growing its memory with nothing required but a
 /// completed TLS handshake.
 const MAX_PENDING_LINE_BYTES: usize = 16 * 1024;
+
+/// Wall-clock budget an unauthenticated connection has to send a valid `Pair`/`Auth` line before
+/// this thread gives up on it and closes it outright -- the same reasoning `dlna.rs`'s and
+/// `http.rs`'s own header-read deadlines already apply to *their* pre-auth phase. `CONNECTION_POLL_
+/// INTERVAL`'s read timeout alone does not bound this: a peer that sends one harmless byte (or
+/// nothing at all, just enough to keep each individual `read` from timing out, or a steady trickle
+/// just inside the timeout) never trips the per-read timeout and can otherwise sit here holding an
+/// `ActiveClientGuard` slot and a TLS session forever without ever completing pairing. Generous
+/// enough for the one real line a legitimate client sends the moment its user has a code or stored
+/// token ready -- pairing is driven by whatever the user already typed before this connection ever
+/// opened, not by typing speed over the wire.
+const UNAUTHENTICATED_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often the driver thread re-reads mpv's own properties to build the next `PlaybackState`.
 const MPV_POLL_INTERVAL: Duration = Duration::from_millis(400);
@@ -966,8 +978,19 @@ fn handle_connection(tcp: TcpStream, ctx: &ServerContext, tls_config: &Arc<rustl
     // reliably as a clean disconnect does, which is what makes this a `Drop` guard rather than a
     // decrement call threaded through every return site below.
     let mut active = ActiveClientGuard::new(&ctx.active_clients);
+    let connected_at = Instant::now();
 
     loop {
+        if !authed && connected_at.elapsed() >= UNAUTHENTICATED_CONNECTION_TIMEOUT {
+            // `send`'s own result is ignored, same as the line-too-long close below: whether or not
+            // this reaches the peer, an unauthenticated connection this old is ending either way.
+            let _ = send(
+                &mut tls,
+                &ServerMessage::Error { id: "?".into(), message: "pairing timed out".into() },
+            );
+            return;
+        }
+
         match tls.read(&mut chunk) {
             Ok(0) => return, // Clean EOF: the peer closed the connection.
             Ok(n) => pending.extend_from_slice(&chunk[..n]),

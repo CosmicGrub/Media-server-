@@ -580,7 +580,15 @@ pub fn run(
             && let Some(i) = current
             && last_resume_poll.elapsed() >= RESUME_POLL_INTERVAL
         {
-            if let Some(pos) = mpv.get_f64("time-pos") {
+            // See `reported_path_still_matches`'s own doc comment for the race this re-confirmation
+            // closes. Reading `path` immediately before `time-pos`, rather than trusting `current`
+            // alone, shrinks that race from "up to a whole poll interval" down to "between two
+            // back-to-back synchronous IPC round trips"; on a mismatch this poll is simply skipped
+            // rather than risking crediting `i` with a different file's position -- the next poll,
+            // a few seconds later, tries again.
+            let still_current =
+                reported_path_still_matches(mpv.get_string("path").as_deref(), &by_path, i);
+            if still_current && let Some(pos) = mpv.get_f64("time-pos") {
                 last_known_pos.insert(i, pos);
             }
             last_resume_poll = Instant::now();
@@ -859,6 +867,24 @@ fn event_index(event: &Value, ids: &std::collections::HashMap<u64, usize>) -> Op
     ids.get(&(id as u64)).copied()
 }
 
+/// Whether a `path` property reply just read alongside a `time-pos` poll still names the file the
+/// poll expected -- the evidence the periodic resume-position poll (in `run`) needs before trusting
+/// that `time-pos` reply at all.
+///
+/// `current_loaded` already guards the race this process's own event handling knows about (the gap
+/// between `start-file` setting `current` and `file-loaded` confirming mpv has caught up to it). It
+/// cannot guard the opposite direction: mpv's real, live state can advance to the *next* file
+/// between the poll deciding to run and its replies actually arriving, even though `current` still
+/// names the file this process has not yet been told it left behind. Without this check, that race
+/// would credit `expected`'s resume position with a different file's `time-pos` entirely.
+fn reported_path_still_matches(
+    reported_path: Option<&str>,
+    by_path: &std::collections::HashMap<String, usize>,
+    expected: usize,
+) -> bool {
+    reported_path.is_some_and(|p| by_path.get(p) == Some(&expected))
+}
+
 /// Count video, audio and subtitle tracks in mpv's `track-list`.
 pub fn count_tracks(list: &Value) -> TrackCounts {
     let mut c = TrackCounts::default();
@@ -999,6 +1025,31 @@ mod tests {
         // An unknown id is not a silent zero.
         let unknown = parse(r#"{"event":"end-file","playlist_entry_id":99}"#).unwrap();
         assert_eq!(event_index(&unknown, &ids), None);
+    }
+
+    #[test]
+    fn a_time_pos_poll_is_trusted_only_while_the_path_property_still_agrees() {
+        let by_path: std::collections::HashMap<String, usize> =
+            [("/m/a.mkv".to_string(), 0), ("/m/b.mkv".to_string(), 1)].into_iter().collect();
+
+        assert!(
+            reported_path_still_matches(Some("/m/a.mkv"), &by_path, 0),
+            "the property genuinely still names the file this poll expected"
+        );
+        assert!(
+            !reported_path_still_matches(Some("/m/b.mkv"), &by_path, 0),
+            "mpv has already moved on to a different file by the time this reply arrived -- the \
+             exact race this check exists to close, since trusting it here would credit file 0's \
+             resume position with file 1's actual time-pos"
+        );
+        assert!(
+            !reported_path_still_matches(None, &by_path, 0),
+            "no property reply at all is not evidence either way"
+        );
+        assert!(
+            !reported_path_still_matches(Some("/m/unknown.mkv"), &by_path, 0),
+            "a path this session never handed mpv is not evidence either way"
+        );
     }
 
     #[test]
