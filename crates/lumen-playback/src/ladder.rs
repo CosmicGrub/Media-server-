@@ -71,15 +71,8 @@ pub fn plan(source: &MediaSource, selection: Selection, caps: &ClientCapabilitie
     let (container, video_path, audio_path) =
         decide_container(source, video, audio, video_path, audio_path, caps, &mut ctx);
 
-    // The *delivered* container, not the plan variant: burn-in re-encodes into whatever the client
-    // will actually open, which for Direct Play is the source's own container.
-    let delivered = match container {
-        ContainerPlan::Original => Some(source.container),
-        ContainerPlan::Remux(c) => Some(c),
-        ContainerPlan::Unavailable => None,
-    };
     let (subtitle_delivery, video_path) =
-        decide_subtitle(subtitle, container, delivered, video, video_path, caps, &mut ctx);
+        decide_subtitle(subtitle, container, source, video, video_path, caps, &mut ctx);
 
     if source.integrity == Integrity::RecoveredLossy {
         // G1 applies to damage as much as to transcoding: T4 without an explanation is silent
@@ -472,12 +465,12 @@ fn preferred_rate(caps: &ClientCapabilities, source_rate: u32) -> u32 {
         let related = source_rate % r == 0 || r % source_rate == 0;
         // Moving to a related rate from an unrelated one is always an improvement, regardless of
         // magnitude -- an unrelated `best` never earned its spot. Otherwise (both related, or both
-        // unrelated) the tie-break is the higher rate at or below the source: once `best` is
-        // related, this must still compare against other related rates only, or a larger unrelated
-        // rate could displace it -- the exact regression this guard exists to prevent.
+        // unrelated) the tie-break is whichever rate sits closer to the source -- see `rate_rank`.
         let improves = match (related, best_related) {
             (true, false) => true,
-            (true, true) | (false, false) => r > best && r <= source_rate,
+            (true, true) | (false, false) => {
+                rate_rank(r, source_rate) < rate_rank(best, source_rate)
+            }
             (false, true) => false,
         };
         if improves {
@@ -486,6 +479,19 @@ fn preferred_rate(caps: &ClientCapabilities, source_rate: u32) -> u32 {
         }
     }
     best
+}
+
+/// Orders a candidate rate by closeness to `source_rate`, for picking the better of two otherwise
+/// equally (un)related rates -- a smaller result is better. A rate at or under the source always
+/// outranks one forced above it, regardless of either one's distance: downsampling as close to the
+/// source as possible loses the least; once every candidate is forced above the source, nothing is
+/// lost by any of them, so the smallest -- the simplest resample -- wins instead. Without the tier
+/// split, "higher is better, as long as it's `<= source`" (correct when a rate at or under the
+/// source exists at all) silently flips into "higher is better, period" once every candidate on the
+/// list exceeds the source, forcing needlessly more upsampling than the same list's own smallest
+/// sufficient rate would have.
+fn rate_rank(r: u32, source_rate: u32) -> (bool, u32) {
+    if r <= source_rate { (false, source_rate - r) } else { (true, r - source_rate) }
 }
 
 /// Never jump straight to stereo AAC (`docs/13` §4.1). E-AC-3 keeps the channel count and is
@@ -630,7 +636,7 @@ fn best_container(
 fn decide_subtitle(
     subtitle: Option<&SubtitleStream>,
     container: ContainerPlan,
-    delivered: Option<Container>,
+    source: &MediaSource,
     video: Option<&VideoStream>,
     video_path: VideoPath,
     caps: &ClientCapabilities,
@@ -638,6 +644,14 @@ fn decide_subtitle(
 ) -> (SubtitleDelivery, VideoPath) {
     let Some(s) = subtitle else {
         return (SubtitleDelivery::None, video_path);
+    };
+
+    // The *delivered* container, not the plan variant: burn-in re-encodes into whatever the client
+    // will actually open, which for Direct Play is the source's own container.
+    let delivered = match container {
+        ContainerPlan::Original => Some(source.container),
+        ContainerPlan::Remux(c) => Some(c),
+        ContainerPlan::Unavailable => None,
     };
 
     // Captions ride inside the video elementary stream, so container rules never apply — but the
@@ -698,7 +712,13 @@ fn decide_subtitle(
                 max_width: video.map_or(caps.display.width, |v| caps.display.width.min(v.width)),
                 max_height: video
                     .map_or(caps.display.height, |v| caps.display.height.min(v.height)),
-                max_bitrate_bps: bitrate_ceiling(caps, None),
+                // Same reasoning applies to bitrate, not just resolution: a burn-in re-encode must
+                // never exceed what the source itself used, which `bitrate_ceiling(caps, None)`
+                // silently dropped by omitting the source bitrate it exists to clamp against.
+                max_bitrate_bps: bitrate_ceiling(
+                    caps,
+                    video.and_then(|v| v.bitrate_bps).or(source.bitrate_bps),
+                ),
                 tone_map_to_sdr: false,
                 tone_map_rolloff: None,
                 // This branch only runs when `decide_video` returned `Copy`, which only happens
@@ -717,10 +737,10 @@ fn decide_subtitle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen_caps::DisplayCaps;
+    use lumen_caps::{DisplayCaps, SubtitleCaps};
     use lumen_model::{
-        ChromaSubsampling, ColorInfo, ColorPrimaries, CropRect, FieldOrder, Rational, StereoMode,
-        StreamFlags, TelecinePattern, Transport,
+        ChromaSubsampling, ColorInfo, ColorPrimaries, CropRect, FieldOrder, Language, Rational,
+        StereoMode, StreamFlags, TelecinePattern, Transport,
     };
 
     /// A single HDR10 video stream mastered at `mastering_peak_nits`, on an otherwise-empty
@@ -843,5 +863,61 @@ mod tests {
         // highest, not stop at the first one it meets.
         caps.audio_sink = lumen_caps::AudioSinkCaps::hd_avr("AVR");
         assert_eq!(preferred_rate(&caps, 384_000), 192_000);
+    }
+
+    #[test]
+    fn preferred_rate_picks_the_smallest_sufficient_rate_when_every_candidate_exceeds_the_source() {
+        // A 22,050 Hz source with no sink rate at or below it at all -- 44,100 Hz (2x) and
+        // 88,200 Hz (4x) are both related, but 88,200 Hz is list-first. The smaller, still-related
+        // rate is the better choice: no candidate here loses anything (all exceed the source), so
+        // the one closest to it -- the simplest resample -- should win, not whichever sorts first.
+        let mut caps = ClientCapabilities::reference_native();
+        caps.audio_sink.pcm_sample_rates = vec![88_200, 44_100];
+        assert_eq!(preferred_rate(&caps, 22_050), 44_100);
+    }
+
+    #[test]
+    fn preferred_rate_prefers_a_rate_at_or_under_the_source_over_any_forced_above_it() {
+        // A tier split, not a single closest-wins rule: 48,000 Hz is numerically closer to the
+        // 44,100 Hz source than 32,000 Hz is, but 48,000 Hz is forced above the source while
+        // 32,000 Hz sits at or under it -- and a rate that need not exceed the source always wins.
+        let mut caps = ClientCapabilities::reference_native();
+        caps.audio_sink.pcm_sample_rates = vec![48_000, 32_000];
+        assert_eq!(preferred_rate(&caps, 44_100), 32_000);
+    }
+
+    #[test]
+    fn a_burn_in_forced_transcode_still_respects_the_sources_own_bitrate() {
+        // The HDR10 source from `hdr_source` plus `reference_native` direct-plays the video outright
+        // (see `no_rolloff_is_graded_when_the_display_already_handles_the_hdr_format`, a few tests
+        // up) -- the one way left to force a video transcode here is a subtitle the client can
+        // neither render nor fetch out of band, pushing the burn-in path through `VideoPath::Copy`'s
+        // own branch.
+        let mut source = hdr_source(1_000);
+        source.bitrate_bps = Some(5_000_000);
+        source.subtitles.push(SubtitleStream {
+            index: 0,
+            codec: SubtitleCodec::Pgs,
+            language: Language::new("eng"),
+            title: None,
+            flags: StreamFlags::enabled(),
+            external: false,
+        });
+        let selection = Selection { video: Some(0), audio: None, subtitle: Some(0) };
+        let caps = ClientCapabilities {
+            subtitles: SubtitleCaps { renderable: vec![], accepts_out_of_band: false },
+            ..ClientCapabilities::reference_native()
+        };
+
+        let outcome = plan(&source, selection, &caps);
+        assert_eq!(outcome.subtitle, SubtitleDelivery::BurnedIn);
+        match outcome.video {
+            VideoPath::Transcode(spec) => assert_eq!(
+                spec.max_bitrate_bps,
+                Some(5_000_000),
+                "a burn-in re-encode must never be allowed to exceed the source's own bitrate"
+            ),
+            other => panic!("expected a burn-in-forced transcode, got {other:?}"),
+        }
     }
 }
