@@ -355,3 +355,110 @@ fn play_with_no_positional_paths_opens_an_idle_mpv_that_exits_cleanly_on_quit() 
         "lumen must exit cleanly once the idle mpv it launched quits, got {status}"
     );
 }
+
+/// `session::run`'s exit-code decision must tell mpv dying abnormally apart from a viewer's
+/// deliberate `q` quit, even when the file that was playing when it happened had already loaded
+/// (and is therefore sitting at `Played`, the same outcome a clean run would leave it at) -- before
+/// the fix, nothing in that decision looked at *how* mpv's process ended, only at each file's own
+/// `Outcome`, so this exact case silently reported exit code 0.
+///
+/// Forces that abnormal exit the same portable way the existing idle-quit test above forces a clean
+/// one: over mpv's own real IPC socket, once `lumen`'s own progress line proves the clip has already
+/// loaded. `quit <code>` is a real, documented mpv IPC command -- not a simulation of a crash, but a
+/// real non-zero process exit, which is the only thing `session::run`'s fix actually inspects.
+#[cfg(unix)]
+#[test]
+fn mpv_exiting_abnormally_mid_file_is_reported_as_a_failure_not_a_success() {
+    if !tools_available() {
+        return;
+    }
+    let dir = TempDir::new("crash");
+    let file = dir.0.join("clip.mp4");
+    make_clip(&file);
+
+    let bin = env!("CARGO_BIN_EXE_lumen");
+    let mut child = KillOnDrop(
+        Command::new(bin)
+            .args([
+                "play",
+                file.to_str().unwrap(),
+                // Headless `--vo=null --ao=null` has no real clock to pace itself against, so an
+                // unpaused file plays through to EOF near-instantly -- `--paused` is what actually
+                // gives this test a real window to land the abnormal quit inside `file-loaded`'s
+                // "it has loaded" guarantee, rather than racing the clip's own natural end.
+                "--paused",
+                "--vo",
+                "null",
+                "--hwdec",
+                "no",
+                "--",
+                "--ao=null",
+            ])
+            .env("TMPDIR", dir.tmp())
+            .env("XDG_RUNTIME_DIR", "")
+            .env("XDG_CONFIG_HOME", dir.home())
+            .env("HOME", dir.home())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("lumen must be spawnable"),
+    );
+
+    if let Some(stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            for line in
+                std::io::BufRead::lines(std::io::BufReader::new(stderr)).map_while(Result::ok)
+            {
+                eprintln!("[lumen stderr] {line}");
+            }
+        });
+    }
+
+    let sock = dir.tmp().join(format!("lumen-play-{}.sock", child.id()));
+    let stdout = child.stdout.take().unwrap();
+    let mut lines = std::io::BufRead::lines(std::io::BufReader::new(stdout));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut saw_loaded = false;
+    let mut captured = String::new();
+    while Instant::now() < deadline {
+        let Some(Ok(line)) = lines.next() else { break };
+        println!("[lumen stdout] {line}");
+        captured.push_str(&line);
+        captured.push('\n');
+        if line.starts_with("[1/1]") {
+            saw_loaded = true;
+            break;
+        }
+    }
+    if !saw_loaded {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("lumen never reported the clip as loaded: {captured}");
+    }
+
+    let mut stream = std::os::unix::net::UnixStream::connect(&sock)
+        .unwrap_or_else(|e| panic!("the playing mpv's own socket must still be connectable ({e})"));
+    use std::io::Write;
+    writeln!(stream, r#"{{"command":["quit",1]}}"#)
+        .expect("send quit-with-nonzero-code over mpv's own ipc socket");
+    stream.flush().expect("flush quit command");
+    drop(stream);
+
+    // Drain the rest of stdout so the final report (with its crash NOTE) is actually captured, then
+    // wait for `lumen` itself to exit.
+    for line in lines.map_while(Result::ok) {
+        println!("[lumen stdout] {line}");
+        captured.push_str(&line);
+        captured.push('\n');
+    }
+    let status = child.wait().expect("lumen must be waitable");
+
+    assert!(
+        !status.success(),
+        "mpv exiting abnormally mid-file must not be reported as a successful run: {captured}"
+    );
+    assert!(
+        captured.contains("exited abnormally"),
+        "the report must say mpv exited abnormally, not just that it ended early: {captured}"
+    );
+}

@@ -404,9 +404,19 @@ impl Index {
         }
 
         // Tombstone every previously-live record whose path was not observed this pass and was not
-        // just claimed as the source of a move to somewhere else in `observed`.
+        // just claimed as the source of a move to somewhere else in `observed`. A record that is
+        // *already* tombstoned and still neither observed nor claimed this pass is carried forward
+        // unchanged rather than skipped -- skipping it would drop it from `fresh` (and therefore from
+        // the index) outright the moment a single pass goes by without it reappearing, which is
+        // exactly the silent, permanent loss `IndexRecord::tombstoned`'s own contract promises never
+        // happens. `report.tombstoned` intentionally only counts records newly tombstoned *this*
+        // pass, matching `ReindexReport::changed`'s "what changed this pass" semantics.
         for (path, record) in &self.by_path {
-            if record.tombstoned || observed_set.contains(path) || claimed_by_move.contains(path) {
+            if observed_set.contains(path) || claimed_by_move.contains(path) {
+                continue;
+            }
+            if record.tombstoned {
+                fresh.insert(path.clone(), record.clone());
                 continue;
             }
             let mut tombstone = record.clone();
@@ -858,6 +868,49 @@ mod tests {
         assert!(
             idx.all_including_tombstoned().any(|r| r.path == path && r.tombstoned),
             "but its history is kept, not erased"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_tombstoned_record_survives_a_second_reindex_pass_while_still_missing() {
+        let dir = tmp_dir("vanish-twice");
+        let path = write_file(&dir, "a.mkv", b"here today");
+
+        let mut idx = Index::default();
+        idx.reindex(std::slice::from_ref(&path), |p, _fp| {
+            Some(rec(p.to_str().unwrap(), "A Movie", 7))
+        })
+        .unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let first =
+            idx.reindex(&[], |_p, _fp| unreachable!("nothing observed, nothing to probe")).unwrap();
+        assert_eq!(first.tombstoned, 1);
+
+        // A second (and third) pass where the file is still missing must not drop the record --
+        // only the very first pass that notices it is gone should count as "tombstoned" in the
+        // report, but the record itself must keep surviving indefinitely until it either reappears
+        // or its content resurfaces at a different path.
+        let second =
+            idx.reindex(&[], |_p, _fp| unreachable!("nothing observed, nothing to probe")).unwrap();
+        assert_eq!(second.tombstoned, 0, "already tombstoned -- nothing new happened this pass");
+        assert!(
+            !second.changed(),
+            "carrying forward an unresolved tombstone is not itself a change"
+        );
+        assert!(
+            idx.all_including_tombstoned().any(|r| r.path == path && r.tombstoned),
+            "the record must still be there after a second missing pass, not silently dropped"
+        );
+
+        let third =
+            idx.reindex(&[], |_p, _fp| unreachable!("nothing observed, nothing to probe")).unwrap();
+        assert_eq!(third.tombstoned, 0);
+        assert!(
+            idx.all_including_tombstoned().any(|r| r.path == path && r.tombstoned),
+            "and still there after a third"
         );
 
         std::fs::remove_dir_all(&dir).ok();

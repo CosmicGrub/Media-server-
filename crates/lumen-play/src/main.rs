@@ -218,14 +218,43 @@ fn main() -> ExitCode {
     }
 }
 
+/// Flags that take a value (the next token, unless that token is itself flag-shaped -- see
+/// `value()`). Kept as the single list both `positional()`'s skip logic and every `value()` call
+/// site implicitly agree on, so the two never drift about which flags consume a following token.
+const VALUE_FLAGS: &[&str] = &[
+    "--seconds",
+    "--limit",
+    "--depth",
+    "--vo",
+    "--hwdec",
+    "--json",
+    "--index",
+    "--search",
+    "--port",
+    "--bind",
+    "--dlna-port",
+    "--dlna-bind",
+    "--dlna-name",
+    "--budget",
+    "--reverify-days",
+];
+
 fn flag(args: &[String], name: &str) -> bool {
     args.iter().take_while(|a| *a != "--").any(|a| a == name)
 }
 
+/// A value-taking flag's value is the very next token, unless that token is itself flag-shaped
+/// (starts with `--`, including the literal `--` passthrough separator) -- in that case the flag
+/// was given with no value, same as if nothing followed it at all. Without this check, a typo like
+/// `--search --limit 5` would silently steal `--limit` as the search string's own literal text,
+/// and `--index --dlna` would resolve the index path to a file literally named `--dlna`.
 fn value(args: &[String], name: &str) -> Option<String> {
     let stop = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let i = args[..stop].iter().position(|a| a == name)?;
-    args.get(i + 1).cloned()
+    match args.get(i + 1) {
+        Some(v) if v.starts_with("--") => None,
+        other => other.cloned(),
+    }
 }
 
 /// Arguments after a bare `--`, passed to mpv verbatim.
@@ -238,15 +267,16 @@ fn passthrough(args: &[String]) -> Vec<String> {
 
 /// Everything that is neither a flag, a flag's value, nor after `--`.
 fn positional(args: &[String]) -> Vec<PathBuf> {
-    const TAKES_VALUE: &[&str] =
-        &["--seconds", "--limit", "--depth", "--vo", "--hwdec", "--json", "--index", "--search"];
     let stop = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let mut out = Vec::new();
     let mut i = 0;
     while i < stop {
         let a = &args[i];
-        if TAKES_VALUE.contains(&a.as_str()) {
-            i += 2;
+        if VALUE_FLAGS.contains(&a.as_str()) {
+            // Mirror value()'s own rule: only actually consume the next token as this flag's
+            // value if it doesn't itself look like a flag.
+            let took_value = args.get(i + 1).is_some_and(|v| !v.starts_with("--"));
+            i += if took_value { 2 } else { 1 };
             continue;
         }
         if a.starts_with("--") {
@@ -390,12 +420,21 @@ fn run(cmd: &str, args: &[String]) -> Result<ExitCode, String> {
     // `NotReached` instead. But `NotReached` alone must not flip the exit code: that is also exactly
     // what an ordinary `play` session looks like when the viewer quits mpv (`q`) partway through
     // after watching some of what they wanted, which is success, not failure. So only a run that
-    // reached zero playbacks counts here.
-    Ok(if session.failed().count() > 0 || (session.played() == 0 && !session.results.is_empty()) {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
-    })
+    // reached zero playbacks counts here -- except `session.crashed`, which is unconditional: mpv's
+    // own process dying abnormally is never a success, even when the file that was playing when it
+    // happened had already loaded (and is therefore sitting at `Played`, not `Failed` or
+    // `NotReached`) -- `Outcome` alone cannot tell a crash mid-file apart from a clean run, only
+    // `crashed` can.
+    Ok(
+        if session.crashed
+            || session.failed().count() > 0
+            || (session.played() == 0 && !session.results.is_empty())
+        {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        },
+    )
 }
 
 /// Append a calibration entry for every file this session actually played -- `docs/15` §C. A file
@@ -935,6 +974,36 @@ mod tests {
         let a = argv(&["--limit"]);
         assert_eq!(value(&a, "--limit"), None);
         assert!(positional(&a).is_empty());
+    }
+
+    #[test]
+    fn a_value_taking_flag_immediately_followed_by_another_flag_does_not_steal_it() {
+        let a = argv(&["/media", "--search", "--limit", "5"]);
+        assert_eq!(value(&a, "--search"), None, "no value was actually given to --search");
+        assert_eq!(value(&a, "--limit"), Some("5".to_string()), "--limit's own value is untouched");
+        assert_eq!(
+            positional(&a),
+            vec![PathBuf::from("/media")],
+            "--limit must not be swallowed as --search's value and pushed as a bogus root"
+        );
+    }
+
+    #[test]
+    fn a_value_taking_flag_immediately_followed_by_the_passthrough_separator_does_not_steal_it() {
+        let a = argv(&["/media", "--search", "--", "--vo=x11"]);
+        assert_eq!(value(&a, "--search"), None, "\"--\" is the passthrough separator, not a value");
+        assert_eq!(positional(&a), vec![PathBuf::from("/media")]);
+        assert_eq!(passthrough(&a), vec!["--vo=x11".to_string()]);
+    }
+
+    #[test]
+    fn a_value_taking_flag_with_nothing_after_it_still_lets_the_next_flag_be_recognised() {
+        // --index given with no path immediately followed by --dlna (a boolean flag) must not
+        // consume "--dlna" as --index's value, and --dlna must still be recognised as itself.
+        let a = argv(&["/media", "--index", "--dlna"]);
+        assert_eq!(value(&a, "--index"), None);
+        assert!(flag(&a, "--dlna"));
+        assert_eq!(positional(&a), vec![PathBuf::from("/media")]);
     }
 
     #[test]

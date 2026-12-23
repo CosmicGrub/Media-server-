@@ -204,7 +204,9 @@ pub fn render_session(rep: &SessionReport) -> String {
             rep.vo_used.as_ref().map_or(String::new(), |vo| format!("  vo={vo}"))
         ));
     }
-    if rep.ended_early {
+    if rep.crashed {
+        s.push_str("  NOTE: mpv exited abnormally before the playlist finished; the remainder is untested\n");
+    } else if rep.ended_early {
         s.push_str("  NOTE: mpv exited before the playlist finished; the remainder is untested\n");
     }
 
@@ -481,11 +483,13 @@ pub fn render_json(scan: &Scan, session: Option<&SessionReport>) -> String {
                 .collect();
             s.push_str(&format!(
                 "  \"session\": {{\n    \"mpv_version\": {},\n    \"vo\": {},\n    \
-                 \"elapsed_s\": {},\n    \"ended_early\": {},\n    \"results\": [\n{}\n    ]\n  }}\n",
+                 \"elapsed_s\": {},\n    \"ended_early\": {},\n    \"crashed\": {},\n    \
+                 \"results\": [\n{}\n    ]\n  }}\n",
                 opt_str(rep.mpv_version.as_deref()),
                 opt_str(rep.vo_used.as_deref()),
                 f64_or_null(Some(rep.elapsed_s)),
                 rep.ended_early,
+                rep.crashed,
                 results.join(",\n")
             ));
         }

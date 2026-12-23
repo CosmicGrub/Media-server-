@@ -249,8 +249,15 @@ pub struct SessionReport {
     pub mpv_version: Option<String>,
     pub vo_used: Option<String>,
     pub elapsed_s: f64,
-    /// mpv exited before the playlist finished.
+    /// mpv exited before the playlist finished -- either the viewer quit it deliberately (`q`), or
+    /// it crashed. See `crashed` for which.
     pub ended_early: bool,
+    /// `ended_early` was due to mpv's own process exiting abnormally (crashed, or killed by a
+    /// signal) rather than a clean, deliberate quit. Tracked separately from `ended_early` because
+    /// an interactive viewer pressing `q` partway through a `play` session also ends the playlist
+    /// early, via the exact same "the child process is gone" code path -- that is success, not a
+    /// crash, and must not flip the run's exit code the way an actual crash must.
+    pub crashed: bool,
     /// What this session learned about where to resume each file it actually played, for the caller
     /// to persist (`docs/15` §A). `Some(seconds)` to save a new position; `None` to clear whatever
     /// was saved before -- a file watched to completion, or barely started, has nothing worth
@@ -549,8 +556,13 @@ pub fn run(
     let mut current_loaded = false;
 
     loop {
-        if let Ok(Some(_)) = child.try_wait() {
+        if let Ok(Some(status)) = child.try_wait() {
             report.ended_early = reached < total;
+            // A deliberate `q` quit exits mpv cleanly (status 0) -- that is success, the same as
+            // idling after the last file. Anything else (crash, signal, a fatal VO/GPU init error)
+            // exits non-zero or is killed by a signal, and must not be reported as if the run had
+            // simply finished.
+            report.crashed = !status.success();
             break;
         }
 
@@ -577,6 +589,20 @@ pub fn run(
         let Some(event) = mpv.next_event(Duration::from_millis(250)) else {
             // (no event this tick)
             if mpv.is_closed() {
+                // `is_closed` means mpv's socket -- and therefore mpv's process -- is gone (see its
+                // own doc comment), the exact same condition the `try_wait` check above exists to
+                // notice. Classify it the same way rather than breaking with `ended_early`/`crashed`
+                // left at their defaults: on a loaded enough system the IPC connection can observe
+                // the process is gone before this loop's own `try_wait` gets another turn, and
+                // without this, that race would silently report mpv dying abnormally as an ordinary
+                // clean finish.
+                report.ended_early = reached < total;
+                report.crashed = match child.try_wait() {
+                    Ok(Some(status)) => !status.success(),
+                    // Not yet reaped, but definitely exiting (the socket it owns just closed) --
+                    // safe to block briefly rather than guess either way.
+                    _ => child.wait().is_ok_and(|status| !status.success()),
+                };
                 break;
             }
             continue;
