@@ -29,6 +29,7 @@
 mod content_directory;
 mod descriptor;
 mod message;
+mod xml_escape;
 
 pub use content_directory::{
     BrowseFlag, BrowseRequest, DidlObject, DidlResource, ObjectClass, SearchCriteria,

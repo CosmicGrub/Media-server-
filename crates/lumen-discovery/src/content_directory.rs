@@ -20,6 +20,8 @@
 //! panicking. Extending this to more of the real grammar is future work, not a claim of full spec
 //! coverage today.
 
+use crate::xml_escape::escape_xml;
+
 /// Which of DIDL-Lite's two browse modes was requested: the object itself (`BrowseMetadata`, used to
 /// resolve one object's own properties) or its children (`BrowseDirectChildren`, used to list a
 /// folder). The only two values UPnP `ContentDirectory:1` defines.
@@ -379,40 +381,6 @@ fn xml_element_text(xml: &str, tag: &str) -> Option<String> {
             return None;
         }
     }
-}
-
-/// Escape the five characters XML text/attribute content cannot carry literally. Applied to every
-/// piece of caller-supplied text (titles, IDs, URLs) before it goes anywhere near a tag boundary --
-/// a title containing `&` or `<` is real, ordinary data (a Blu-ray title with "Ampersand & Friends"),
-/// not something to reject.
-fn escape_xml(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            other if is_xml_legal_char(other) => out.push(other),
-            // XML 1.0's Char production forbids raw control bytes like BEL (0x07). Such bytes are
-            // legal in Unix filenames (mangled rips, bad encodings) and would otherwise pass straight
-            // through into `<dc:title>`, making the whole Browse/Search response not well-formed.
-            _ => out.push('\u{FFFD}'),
-        }
-    }
-    out
-}
-
-/// Whether `c` is legal in XML 1.0 character data per the Char production:
-/// `#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`.
-fn is_xml_legal_char(c: char) -> bool {
-    matches!(c,
-        '\u{9}' | '\u{A}' | '\u{D}'
-        | '\u{20}'..='\u{D7FF}'
-        | '\u{E000}'..='\u{FFFD}'
-        | '\u{10000}'..='\u{10FFFF}'
-    )
 }
 
 /// The inverse of [`escape_xml`], for reading a leaf element's text content back out.

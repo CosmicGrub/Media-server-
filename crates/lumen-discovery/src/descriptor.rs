@@ -4,6 +4,8 @@
 //! query this before attempting to browse at all, and treat its absence as "not a real MediaServer" --
 //! a UPnP-spec requirement this crate honours even though `Browse` is the feature that matters).
 
+use crate::xml_escape::escape_xml;
+
 /// Everything the device description document needs to name this specific server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceIdentity {
@@ -229,36 +231,6 @@ pub fn build_get_current_connection_info_response() -> String {
      <Status>OK</Status>\
      </u:GetCurrentConnectionInfoResponse></s:Body></s:Envelope>"
         .to_string()
-}
-
-fn escape_xml(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            other if is_xml_legal_char(other) => out.push(other),
-            // XML 1.0's Char production forbids raw control bytes like BEL (0x07). Such bytes are
-            // legal in Unix filenames (mangled rips, bad encodings) and would otherwise pass straight
-            // through into the SCPD/description output, making it not well-formed.
-            _ => out.push('\u{FFFD}'),
-        }
-    }
-    out
-}
-
-/// Whether `c` is legal in XML 1.0 character data per the Char production:
-/// `#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`.
-fn is_xml_legal_char(c: char) -> bool {
-    matches!(c,
-        '\u{9}' | '\u{A}' | '\u{D}'
-        | '\u{20}'..='\u{D7FF}'
-        | '\u{E000}'..='\u{FFFD}'
-        | '\u{10000}'..='\u{10FFFF}'
-    )
 }
 
 #[cfg(test)]
