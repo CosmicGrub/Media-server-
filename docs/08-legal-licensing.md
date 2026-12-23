@@ -107,6 +107,10 @@ in §1.3 above for Windows; pending verification for Linux), not a silent gap:
 - `ci/license-gate.sh` (§1.1) does not inspect either the downloaded Windows `mpv.exe` or the vendored Linux
   `mpv`/shared libraries — it scans `native/`'s recipes and an `FFMPEG_BIN` the caller supplies, neither of which
   these binaries are. Nothing in CI currently flags either bundle.
+- **The Windows bundle now ships the GPL notice and license text alongside `mpv.exe`** — see
+  `crates/lumen-play/assets/THIRD-PARTY-NOTICE-windows-mpv.txt` and `GPL-2.0.txt`, copied in by both
+  `package-windows.sh --with-mpv` and `release.yml`. That closes the separate "distributed with no notice"
+  problem; it does not make the bundle LGPL, and does not add any CI enforcement.
 - Neither applies to macOS/iOS/tvOS: App Store terms independently forbid shipping GPL there, exception or not.
 - Closes when spike S4's `native/` build produces real LGPL mpv/FFmpeg for Windows and Linux and the bundling
   steps switch to it — see [ADR-0002](adr/0002-lgpl-only-build.md), "Current exceptions", for the full record.

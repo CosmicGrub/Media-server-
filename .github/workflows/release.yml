@@ -221,6 +221,13 @@ jobs:
           $d3d = Get-ChildItem -Path $tmp -Filter 'd3dcompiler_*.dll' -Recurse | Select-Object -First 1
           if ($d3d) { Copy-Item $d3d.FullName $out -Force }
 
+          # This upstream mpv.exe is GPLv2+, statically linked -- see
+          # docs/adr/0002-lgpl-only-build.md and docs/08-legal-licensing.md §1.4. Shipping it with
+          # no license text or notice would be a GPL §1 violation on top of the licensing exception
+          # itself.
+          Copy-Item 'crates/lumen-play/assets/GPL-2.0.txt' $out -Force
+          Copy-Item 'crates/lumen-play/assets/THIRD-PARTY-NOTICE-windows-mpv.txt' $out -Force
+
           # Proof the pair works together, which is the only thing that makes this a bundle rather
           # than two files in a folder.
           & "$out/lumen.exe" doctor
@@ -355,6 +362,9 @@ jobs:
 
           Playback controls are mpv's own: space, arrows, f, q.
           Exit codes: 0 all played, 1 something failed, 2 setup problem.
+
+          mpv.exe in this folder is a third-party binary under different (GPLv2+) license terms
+          than lumen.exe's own LICENSE -- see THIRD-PARTY-NOTICE-windows-mpv.txt and GPL-2.0.txt.
           TXT
           else
             cat > "$OUT/START-HERE.txt" <<'TXT'

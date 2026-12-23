@@ -1,0 +1,40 @@
+Third-party component bundled with this Windows release: mpv.exe
+==================================================================
+
+This folder includes a pre-built mpv.exe (and, if present, d3dcompiler_*.dll)
+obtained unmodified from:
+
+    https://github.com/shinchiro/mpv-winbuild-cmake
+
+mpv.exe is NOT covered by this project's own license -- see LICENSE in this
+folder (the Mozilla Public License 2.0), which applies to lumen.exe only.
+mpv.exe is a separate, third-party binary with its own license terms.
+
+That specific upstream build is configured with --enable-gpl
+--enable-libx264 --enable-libx265 and statically links FFmpeg, libx264 and
+libx265 into mpv.exe. The result is licensed under the GNU General Public
+License, version 2 or later (GPLv2+) -- see GPL-2.0.txt in this folder for
+the full license text, which this notice accompanies as GPLv2 section 1
+requires.
+
+Because mpv.exe is statically linked and distributed alongside lumen.exe in
+this same folder, THIS WINDOWS RELEASE AS A WHOLE IS DISTRIBUTED UNDER
+GPLv2+ WHILE THIS EXCEPTION STANDS -- not under lumen's own MPL-2.0 license.
+This is a disclosed, temporary exception to this project's LGPL-only
+architecture, recorded in the project's source repository at
+docs/adr/0002-lgpl-only-build.md and docs/08-legal-licensing.md section 1.4,
+which document the full reasoning and the condition under which it closes.
+
+Corresponding source code:
+  mpv:                    https://github.com/mpv-player/mpv
+  FFmpeg:                 https://github.com/FFmpeg/FFmpeg
+  x264:                   https://code.videolan.org/videolan/x264
+  x265:                   https://bitbucket.org/multicoreware/x265_git
+  This exact prebuilt binary's build recipe and release history:
+                           https://github.com/shinchiro/mpv-winbuild-cmake
+
+You may obtain the complete corresponding source for the exact mpv.exe
+bundled in this folder from the upstream project above, at the release
+matching the version string reported by running:
+
+    .\mpv.exe --version

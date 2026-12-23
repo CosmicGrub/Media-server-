@@ -121,6 +121,13 @@ Both are recorded as **conscious, disclosed exceptions**, not a silent gap:
 - `ci/license-gate.sh` does not inspect either the downloaded Windows `mpv.exe` or the vendored Linux
   `mpv`/`lib/*.so*` — see "Enforcement" above. Nothing in CI currently blocks or even flags either bundle on
   license grounds.
+- **The Windows bundle itself now carries the required GPL notice and license text** —
+  `crates/lumen-play/package-windows.sh --with-mpv` and `release.yml`'s "Bundle mpv (Windows)" step both copy
+  `crates/lumen-play/assets/GPL-2.0.txt` (the full GPLv2 text) and
+  `crates/lumen-play/assets/THIRD-PARTY-NOTICE-windows-mpv.txt` (explaining what is GPL, why, and where the
+  corresponding source lives) into the bundle alongside `mpv.exe`, and `START-HERE.txt` points to them. This
+  closes the "ships with no notice" gap specifically — it does **not** close the exception itself: the bundle
+  is still GPL-tainted as distributed, and `ci/license-gate.sh` still does not inspect it.
 - **Exit condition:** these exceptions close when spike S4 ships a built `native/` LGPL-only mpv/FFmpeg for
   Windows and Linux and the bundling steps switch to it, *or* when the team makes the "ship as GPL" decision in
   [`../08-legal-licensing.md`](../08-legal-licensing.md) §1.3 permanent and this ADR is revised accordingly

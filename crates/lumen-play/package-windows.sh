@@ -46,6 +46,7 @@ rm -rf "$OUT"
 mkdir -p "$OUT"
 cp "$EXE" "$OUT/"
 cp "$ROOT/crates/lumen-play/README.md" "$OUT/README.md"
+cp "$ROOT/LICENSE" "$OUT/LICENSE"
 cp "$ROOT/scripts/windows/Install-LumenServeTask.ps1" "$OUT/"
 
 # The desktop icon, so a Desktop/Start Menu shortcut can be created the moment this bundle is
@@ -113,6 +114,9 @@ Exit codes: 0 everything played, 1 at least one file failed, 2 setup problem.
 If mpv is somewhere else already, point at it instead of moving anything:
 
        set LUMEN_MPV=D:\path\to\mpv.exe
+
+If this folder contains mpv.exe, see THIRD-PARTY-NOTICE-windows-mpv.txt: it is a third-party
+binary under different (GPLv2+) license terms than lumen.exe's own LICENSE.
 TXT
 
 if [ "$WITH_MPV" = 1 ]; then
@@ -156,6 +160,13 @@ if [ "$WITH_MPV" = 1 ]; then
         D3D=$(find "$TMP/x" -name "d3dcompiler_*.dll" | head -1)
         [ -n "$D3D" ] && cp "$D3D" "$OUT/"
         echo "  bundled mpv.exe ($(du -h "$OUT/mpv.exe" | cut -f1))"
+
+        # This upstream mpv.exe is GPLv2+, statically linked -- see docs/adr/0002-lgpl-only-build.md
+        # and docs/08-legal-licensing.md §1.4. Shipping it with no license text or notice would be a
+        # GPL §1 violation on top of the licensing exception itself; both files below travel with
+        # mpv.exe into every bundle that carries it, independent of this script's own $OUT/LICENSE.
+        cp "$ROOT/crates/lumen-play/assets/GPL-2.0.txt" "$OUT/"
+        cp "$ROOT/crates/lumen-play/assets/THIRD-PARTY-NOTICE-windows-mpv.txt" "$OUT/"
     fi
 fi
 
