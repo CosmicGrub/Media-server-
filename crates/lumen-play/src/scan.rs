@@ -585,6 +585,15 @@ fn walk(dir: &Path, depth: usize, opts: &ScanOptions, out: &mut Scan) {
         }
     };
 
+    // Computed once per directory, before the loop below sees any of its entries, rather than
+    // inline per-entry: a title directory holding both a `BDMV` and a `VIDEO_TS` side by side
+    // (unusual, but not ruled out by anything here) must still become exactly one record, sharing
+    // the same deterministic winner -- `DISC_STRUCTURE_DIRS`'s own declared order, not `read_dir`'s
+    // platform-dependent iteration order -- that `disc_structure_marker` already picks for
+    // `walk_candidates`'s equivalent path. Picking per-entry as each marker was reached used to let
+    // every marker found add its own record, all sharing one path with different sizes.
+    let disc_marker = disc_structure_marker(dir);
+
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -604,7 +613,9 @@ fn walk(dir: &Path, depth: usize, opts: &ScanOptions, out: &mut Scan) {
             // `BDMV`/`VIDEO_TS` itself, so the synthesized entry points at the parent and the whole
             // subtree is skipped rather than walked file by file.
             if DISC_STRUCTURE_DIRS.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
-                out.files.push(disc_structure(dir, &path));
+                if disc_marker.as_deref() == Some(path.as_path()) {
+                    out.files.push(disc_structure(dir, &path));
+                }
                 continue;
             }
             walk(&path, depth + 1, opts, out);
@@ -672,19 +683,17 @@ fn is_candidate_extension(path: &Path) -> bool {
 /// If `dir` is itself a disc-structure "title" directory -- i.e. it directly contains a `BDMV`/
 /// `VIDEO_TS` marker subdirectory -- returns that marker subdirectory's path.
 ///
-/// `pub(crate)` so `reindex.rs`'s candidate classification can recognise the synthesized
-/// "one candidate per disc structure" path [`walk_candidates`] emits (the parent, not any of the
-/// fragment files inside) and build the same single [`ScannedFile`] `walk`'s own disc-structure
-/// branch already does, rather than trying to sniff the directory itself as if it were a file.
-///
-/// **Known, narrow limitation**: `walk`'s own equivalent branch emits one full record *per* marker
-/// it finds, so a title directory holding both a `BDMV` and a `VIDEO_TS` at once (not how a real
-/// disc rip is ever organised) becomes two differently-sized records sharing one path there, but
-/// only one record here -- `lumen-index`'s `IndexRecord` is fundamentally one-per-path, so matching
-/// that exactly is not achievable without a deeper change to that model, for a case this unlikely
-/// to occur. Checked in [`DISC_STRUCTURE_DIRS`]'s own declared order (`BDMV` before `VIDEO_TS`)
-/// rather than `read_dir`'s platform-dependent iteration order, so which one wins is at least a
-/// fixed, reproducible choice rather than a race.
+/// `pub(crate)` for two callers that both need the exact same answer `walk`'s own disc-structure
+/// branch acts on: `reindex.rs`'s candidate classification, to recognise the synthesized "one
+/// candidate per disc structure" path [`walk_candidates`] emits (the parent, not any of the
+/// fragment files inside) and build the same single [`ScannedFile`] rather than trying to sniff the
+/// directory itself as if it were a file; and `walk` itself, so a title directory holding both a
+/// `BDMV` and a `VIDEO_TS` at once (not how a real disc rip is ever organised, but not ruled out by
+/// anything here) still produces exactly one record for that path -- `lumen-index`'s `IndexRecord`
+/// is fundamentally one-per-path, so two would already collide there even before reaching it.
+/// Checked in [`DISC_STRUCTURE_DIRS`]'s own declared order (`BDMV` before `VIDEO_TS`) rather than
+/// `read_dir`'s platform-dependent iteration order, so which one wins is at least a fixed,
+/// reproducible choice rather than a race -- and the same choice everywhere this is asked.
 pub(crate) fn disc_structure_marker(dir: &Path) -> Option<PathBuf> {
     let entries: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().collect();
     for marker in DISC_STRUCTURE_DIRS {
@@ -1012,6 +1021,31 @@ mod tests {
         assert_eq!(disc.parsed.title, "Interstellar");
         assert_eq!(disc.parsed.year, Some(2014));
         assert_eq!(disc.size, 2_001_000, "sums every file under the disc structure");
+    }
+
+    #[test]
+    fn a_title_holding_both_disc_markers_at_once_is_still_only_one_item() {
+        // Not how a real disc rip is ever organised, but `walk` used to emit one full record per
+        // marker it found rather than per title directory: a BDMV and a VIDEO_TS side by side used
+        // to become two records sharing this same path, with different sizes, rather than the one
+        // record `disc_structure_marker`'s own documented tie-break (BDMV before VIDEO_TS) picks.
+        let d = TempDir::new("two-disc-markers");
+        d.file("Both (2014)/BDMV/STREAM/00000.m2ts", &[0u8; 3_000_000]);
+        d.file("Both (2014)/VIDEO_TS/VTS_01_1.VOB", &[0u8; 1_000_000]);
+
+        let s = scan(std::slice::from_ref(&d.0), &ScanOptions::default());
+        assert_eq!(
+            s.playable().count(),
+            1,
+            "a title dir with both markers must still be exactly one item: {:?}",
+            s.files.iter().map(|f| (&f.path, f.size)).collect::<Vec<_>>()
+        );
+
+        let disc = &s.files[0];
+        assert!(disc.path.ends_with("Both (2014)"), "{:?}", disc.path);
+        assert_eq!(disc.container, Some(Container::DiscStructure));
+        // BDMV wins the tie-break, so the size is BDMV's alone, not VIDEO_TS's and not their sum.
+        assert_eq!(disc.size, 3_000_000);
     }
 
     #[test]
