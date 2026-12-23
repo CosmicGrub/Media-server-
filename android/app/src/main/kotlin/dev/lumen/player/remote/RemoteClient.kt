@@ -107,21 +107,36 @@ class RemoteClient {
         val generation = connectionGeneration.get()
         _connection.value = ConnectionState.Connecting
         try {
-            val s = withContext(Dispatchers.IO) {
+            val (s, tm) = withContext(Dispatchers.IO) {
                 val raw = Socket().apply { connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS) }
                 val tm = FingerprintTrustManager(pinnedFingerprint)
                 val sslContext = SSLContext.getInstance("TLS")
                 sslContext.init(null, arrayOf(tm), SecureRandom())
                 val tls = sslContext.socketFactory.createSocket(raw, host, port, true) as SSLSocket
                 tls.startHandshake()
-                trustManager = tm
-                tls
+                tls to tm
+            }
+            // The handshake above is slow enough (a real network round trip, not just a lock) that a
+            // second connect() -- or an explicit close()/release() -- can land while it is in flight.
+            // Whichever one runs has already bumped connectionGeneration past what this call captured
+            // above; without this check, whichever attempt's handshake happens to finish *last* would
+            // win, unconditionally overwriting socket/writer/trustManager/readerJob/_connection with
+            // an already-superseded connection nothing asked for anymore, and leaking the socket this
+            // attempt just opened since nothing would be left tracking it to ever close it.
+            if (connectionGeneration.get() != generation) {
+                runCatching { s.close() }
+                return
             }
             socket = s
+            trustManager = tm
             writer = LineWriter(OutputStreamWriter(s.getOutputStream(), Charsets.UTF_8))
             _connection.value = ConnectionState.AwaitingPairing
             readerJob = scope.launch { readLoop(s, generation) }
         } catch (e: java.io.IOException) {
+            // Same race as above, the failure path instead of the success path: a superseded
+            // attempt's own connection error must not clobber a newer connection's state, which may
+            // already be healthy by the time this one's handshake finally throws.
+            if (connectionGeneration.get() != generation) return
             // Covers both a plain connection failure and a rejected/mismatched TLS handshake --
             // startHandshake() throws SSLHandshakeException, an IOException subclass, wrapping
             // whatever FingerprintTrustManager threw, so its message (which names the mismatch)
