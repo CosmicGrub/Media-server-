@@ -38,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.lumen.player.formatClockDuration
 
 /**
  * The remote-control screen: pair with a `lumen serve` on the LAN, then browse and drive its
@@ -238,8 +239,11 @@ private fun NowPlayingCard(playback: RemoteProtocol.PlaybackState, vm: RemoteVie
                     },
                 )
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(formatMs(dragPosition?.toLong() ?: now.positionMs), style = MaterialTheme.typography.labelSmall)
-                    Text(formatMs(now.durationMs), style = MaterialTheme.typography.labelSmall)
+                    Text(
+                        formatClockDuration(dragPosition?.toLong() ?: now.positionMs),
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                    Text(formatClockDuration(now.durationMs), style = MaterialTheme.typography.labelSmall)
                 }
                 Spacer(Modifier.height(8.dp))
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -349,13 +353,3 @@ internal fun formatClientCount(count: Long): String =
     "${plural(count, "client")} connected"
 
 private fun plural(n: Long, unit: String): String = if (n == 1L) "1 $unit" else "$n ${unit}s"
-
-/** `h:mm:ss`, or `m:ss` under an hour — the same convention the local player's duration text uses,
- * so a number on this screen reads the same way as one on the other. */
-private fun formatMs(ms: Long): String {
-    val total = (ms / 1000).coerceAtLeast(0)
-    val h = total / 3600
-    val m = (total % 3600) / 60
-    val s = total % 60
-    return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
-}

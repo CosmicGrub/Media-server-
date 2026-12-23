@@ -107,14 +107,6 @@ class ResumePolicyTest {
     }
 
     @Test
-    fun `durations format the way a person writes them`() {
-        assertEquals("0:42", PlayerViewModel.formatDuration(42_000))
-        assertEquals("42:10", PlayerViewModel.formatDuration(42 * 60_000 + 10_000))
-        assertEquals("2:05:03", PlayerViewModel.formatDuration(2 * 3600_000 + 5 * 60_000 + 3_000))
-        assertEquals("0:00", PlayerViewModel.formatDuration(-5))
-    }
-
-    @Test
     fun `the content key samples the same regions as the desktop`() {
         // Head, middle and tail, plus the length. Head catches the container header, middle the
         // payload, tail the index or `moov` that many muxers write last. Getting this wrong would

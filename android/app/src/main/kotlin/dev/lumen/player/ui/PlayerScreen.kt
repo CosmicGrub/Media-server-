@@ -51,6 +51,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import dev.lumen.player.fold.Posture
 import dev.lumen.player.fold.rememberPosture
+import dev.lumen.player.formatClockDuration
 import dev.lumen.player.library.MediaItem
 import dev.lumen.player.player.PlayerViewModel
 import dev.lumen.player.player.UiState
@@ -570,12 +571,12 @@ private fun GestureFeedbackOverlay(feedback: GestureFeedback, modifier: Modifier
                 is GestureFeedback.Seek -> {
                     val sign = if (feedback.deltaMs >= 0) "+" else "-"
                     Text(
-                        PlayerViewModel.formatDuration(feedback.targetMs),
+                        formatClockDuration(feedback.targetMs),
                         color = Color.White,
                         style = MaterialTheme.typography.headlineSmall,
                     )
                     Text(
-                        "$sign${PlayerViewModel.formatDuration(kotlin.math.abs(feedback.deltaMs))}",
+                        "$sign${formatClockDuration(kotlin.math.abs(feedback.deltaMs))}",
                         color = Color.White.copy(alpha = 0.8f),
                         style = MaterialTheme.typography.labelLarge,
                     )

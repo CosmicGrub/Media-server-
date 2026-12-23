@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import dev.lumen.player.formatClockDuration
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -39,20 +40,16 @@ data class MediaItem(
 }
 
 /**
- * Duration as `h:mm:ss`, or `m:ss` under an hour.
+ * Duration as `h:mm:ss`, or `m:ss` under an hour -- except when it is unknown rather than zero.
+ * MediaStore reports 0 for a file it could not probe; showing "0:00" would claim the file is empty,
+ * and a dash says the length is unknown, which is the truth.
  *
  * A free function over a primitive rather than a method, so it unit-tests on a plain JVM —
  * `MediaItem` holds an Android `Uri`, and constructing one outside a device drags in the whole
  * framework for the sake of checking string formatting.
  */
-internal fun formatDuration(durationMs: Long): String {
-    if (durationMs <= 0) return "—"
-    val total = durationMs / 1000
-    val h = total / 3600
-    val m = (total % 3600) / 60
-    val s = total % 60
-    return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
-}
+internal fun formatDuration(durationMs: Long): String =
+    if (durationMs <= 0) "—" else formatClockDuration(durationMs)
 
 /** Byte count in the largest unit that keeps it above 1. */
 internal fun formatSize(sizeBytes: Long): String {

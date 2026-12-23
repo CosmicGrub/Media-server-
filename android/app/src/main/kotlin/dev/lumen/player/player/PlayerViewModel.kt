@@ -13,6 +13,7 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import dev.lumen.player.formatClockDuration
 import dev.lumen.player.library.ContentKey
 import dev.lumen.player.library.MediaItem
 import dev.lumen.player.library.MediaLibrary
@@ -224,7 +225,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(
             nowPlaying = item,
             error = null,
-            notice = startAt?.let { "Resumed from ${formatDuration(it)}" },
+            notice = startAt?.let { "Resumed from ${formatClockDuration(it)}" },
         )
 
         val exoItem = ExoMediaItem.fromUri(item.uri)
@@ -260,7 +261,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             if (controller.currentPosition <= LATE_RESUME_WINDOW_MS) {
                 controller.seekTo(saved)
                 _state.value =
-                    _state.value.copy(notice = "Resumed from ${formatDuration(saved)} (moved file)")
+                    _state.value.copy(notice = "Resumed from ${formatClockDuration(saved)} (moved file)")
             }
         }
     }
@@ -346,14 +347,5 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
          * be the player moving the film without being asked.
          */
         const val LATE_RESUME_WINDOW_MS = 15_000L
-
-        /** `h:mm:ss`, or `m:ss` under an hour. */
-        fun formatDuration(ms: Long): String {
-            val total = (ms / 1000).coerceAtLeast(0)
-            val h = total / 3600
-            val m = (total % 3600) / 60
-            val s = total % 60
-            return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
-        }
     }
 }
