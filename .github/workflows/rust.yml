@@ -72,8 +72,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Pinned to an exact version rather than the floating `@stable` tag, which re-resolves to
+      # whatever stable release is current on the day the workflow happens to run -- so the same
+      # commit could pass today and fail next month on a toolchain nobody here ever saw, purely from
+      # new lints (this already happened once, bumping the MSRV in Cargo.toml surfaced a wave of new
+      # clippy lints workspace-wide) or codegen changes upstream. Bump deliberately, alongside the
+      # same version in `lint`'s toolchain install below and in `release.yml`.
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -202,7 +208,9 @@ jobs:
     runs-on: ${{ vars.LUMEN_RUNNER_LINUX || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Same pinned version as the `test` job above -- see its comment. A clippy/rustfmt version
+      # drift between the two jobs would be its own source of "passed in one job, not the other."
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2

@@ -95,7 +95,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned to the same exact version as rust.yml's jobs (see its comment there) rather than the
+      # floating `@stable` tag, so a release build can't start failing -- or silently start compiling
+      # with a different toolchain than every other check just ran -- without a deliberate bump here.
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ matrix.target }}
 
