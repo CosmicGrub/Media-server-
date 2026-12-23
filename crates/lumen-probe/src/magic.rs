@@ -187,10 +187,7 @@ fn sniff_isobmff(head: &[u8]) -> Option<Candidate> {
         let compatible = head.get(16..box_end).unwrap_or(&[]);
         let fragmented = FRAGMENTED_BRANDS.iter().any(|b| brand == b.as_slice())
             || box_type == b"styp"
-            || compatible
-                .chunks_exact(4)
-                .take(8)
-                .any(|c| FRAGMENTED_BRANDS.iter().any(|b| c == b.as_slice()));
+            || compatible.as_chunks::<4>().0.iter().take(8).any(|c| FRAGMENTED_BRANDS.contains(&c));
         return Some(Candidate {
             container: if fragmented { Container::FragmentedMp4 } else { Container::Mp4 },
             confidence: Confidence::Certain,

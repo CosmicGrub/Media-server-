@@ -460,9 +460,9 @@ fn preferred_rate(caps: &ClientCapabilities, source_rate: u32) -> u32 {
     // Prefer a rate that is an integer relative of the source, so the resampler has the easiest job.
     let sink = &caps.audio_sink;
     let mut best = *sink.pcm_sample_rates.first().unwrap_or(&48_000);
-    let mut best_related = source_rate % best == 0 || best % source_rate == 0;
+    let mut best_related = source_rate.is_multiple_of(best) || best.is_multiple_of(source_rate);
     for &r in &sink.pcm_sample_rates {
-        let related = source_rate % r == 0 || r % source_rate == 0;
+        let related = source_rate.is_multiple_of(r) || r.is_multiple_of(source_rate);
         // Moving to a related rate from an unrelated one is always an improvement, regardless of
         // magnitude -- an unrelated `best` never earned its spot. Otherwise (both related, or both
         // unrelated) the tie-break is whichever rate sits closer to the source -- see `rate_rank`.

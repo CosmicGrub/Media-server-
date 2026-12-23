@@ -33,6 +33,13 @@ type ClientTls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 #[derive(Debug)]
 struct PinnedFingerprint(String);
 
+/// `ring::default_provider()` is deprecated in favor of the post-quantum-capable `aws-lc-rs`
+/// backend -- the same deliberate, not-yet-made decision `remote/tls.rs`'s own
+/// `install_crypto_provider` documents and allows. This test cannot import that helper directly
+/// (`lumen-play` is a binary crate with no library target an integration test can link against,
+/// per this file's own module doc), so it gets one local copy of the same reasoning instead of
+/// six independent ones.
+#[allow(deprecated)]
 impl ServerCertVerifier for PinnedFingerprint {
     fn verify_server_cert(
         &self,
@@ -87,6 +94,16 @@ impl ServerCertVerifier for PinnedFingerprint {
             .signature_verification_algorithms
             .supported_schemes()
     }
+}
+
+/// Installs rustls's crypto backend for this test's own `ClientConfig`/`ClientConnection` -- the
+/// one-helper-not-six version of the deprecation this file's `#[allow(deprecated)]` on
+/// `ServerCertVerifier for PinnedFingerprint` already explains. Idempotent: a second, failed
+/// install because one is already there is the expected, harmless outcome across this file's many
+/// independent `#[test]` functions, each standing up its own server and client.
+#[allow(deprecated)]
+fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 /// A tiny hand-rolled JSON line, matching exactly the shape `lumen_play::remote::protocol::ClientMessage::parse` expects. Not the `json` module's own writer — that is a private detail of the
@@ -455,7 +472,7 @@ fn a_client_pairs_plays_seeks_and_reads_state_back_from_real_mpv() {
         }
     });
 
-    rustls::crypto::ring::default_provider().install_default().ok();
+    install_crypto_provider();
 
     // Give the listener a moment to actually be accepting connections — it starts after the
     // pairing code is printed, so there is a real (if short) window between the two.
@@ -498,13 +515,12 @@ fn a_client_pairs_plays_seeks_and_reads_state_back_from_real_mpv() {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while std::time::Instant::now() < deadline {
         let msg = read_message(&mut tls);
-        if msg.ty().as_deref() == Some("state") {
-            if let Some(serde_json_lite::Val::Map(np)) = msg.0.get("now_playing") {
-                if np.get("path").is_some() {
-                    saw_playing = true;
-                    break;
-                }
-            }
+        if msg.ty().as_deref() == Some("state")
+            && let Some(serde_json_lite::Val::Map(np)) = msg.0.get("now_playing")
+            && np.get("path").is_some()
+        {
+            saw_playing = true;
+            break;
         }
     }
     assert!(saw_playing, "expected an unprompted state push naming the file now playing");
@@ -730,7 +746,7 @@ fn rescan_makes_library_version_real_and_reflects_a_newly_added_file() {
         }
     });
 
-    rustls::crypto::ring::default_provider().install_default().ok();
+    install_crypto_provider();
     let mut tls = connect_tls(port, &fingerprint, Duration::from_secs(10));
     tls.write_all(request("1", &format!("\"type\":\"pair\",\"code\":\"{code}\"")).as_bytes())
         .unwrap();
@@ -1357,7 +1373,7 @@ fn spawn_paired_server_with_env(
         }
     });
 
-    rustls::crypto::ring::default_provider().install_default().ok();
+    install_crypto_provider();
     let mut tls = connect_tls(port, &fingerprint, Duration::from_secs(10));
     tls.write_all(request("1", &format!("\"type\":\"pair\",\"code\":\"{code}\"")).as_bytes())
         .unwrap();
@@ -1540,13 +1556,12 @@ fn distinct_library_versions_over(
     let mut pending = String::new();
     while std::time::Instant::now() < deadline {
         let Some(msg) = try_read_message(tls, &mut pending) else { continue };
-        if msg.ty().as_deref() == Some("state") {
-            if let Some(v) = num_in(&msg.0, "library_version").map(|n| n as u64) {
-                if v > max_seen {
-                    beyond_baseline.push(v);
-                    max_seen = v;
-                }
-            }
+        if msg.ty().as_deref() == Some("state")
+            && let Some(v) = num_in(&msg.0, "library_version").map(|n| n as u64)
+            && v > max_seen
+        {
+            beyond_baseline.push(v);
+            max_seen = v;
         }
     }
     beyond_baseline
@@ -1712,6 +1727,12 @@ fn encode_probe_file2(dir: &std::path::Path) -> PathBuf {
 /// Connect over TCP, then complete a TLS handshake pinned to `fingerprint` — the same trust-on-first-
 /// use a real client performs, not a bypass of it. `ServerName` is required by the API but never
 /// actually checked: [`PinnedFingerprint`] verifies the certificate by its hash alone.
+///
+/// `ClientConfig::builder()` is deprecated in favor of `builder_with_provider()`, which takes a
+/// provider explicitly rather than reading whatever [`install_crypto_provider`] last installed
+/// process-wide -- the same "not changing this as a side effect" reasoning as that function's own
+/// `#[allow(deprecated)]`.
+#[allow(deprecated)]
 fn connect_tls(port: u16, fingerprint: &str, timeout: Duration) -> ClientTls {
     let tcp = connect_with_retry(port, timeout);
     let pinned = fingerprint.replace(':', "").to_lowercase();
@@ -1945,7 +1966,7 @@ fn hls_playlist_and_segments_are_generated_lazily_cached_and_authenticated() {
         }
     });
 
-    rustls::crypto::ring::default_provider().install_default().ok();
+    install_crypto_provider();
 
     let mut tls = connect_tls(port, &fingerprint, Duration::from_secs(10));
     tls.write_all(request("1", &format!("\"type\":\"pair\",\"code\":\"{code}\"")).as_bytes())
@@ -2270,7 +2291,7 @@ fn dash_manifest_and_segments_are_generated_lazily_cached_and_authenticated() {
         }
     });
 
-    rustls::crypto::ring::default_provider().install_default().ok();
+    install_crypto_provider();
 
     let mut tls = connect_tls(port, &fingerprint, Duration::from_secs(10));
     tls.write_all(request("1", &format!("\"type\":\"pair\",\"code\":\"{code}\"")).as_bytes())
@@ -2574,7 +2595,7 @@ fn drive_mpv_touches_the_playing_marker_while_real_mpv_is_actually_playing() {
         }
     });
 
-    rustls::crypto::ring::default_provider().install_default().ok();
+    install_crypto_provider();
     let mut tls = connect_tls(port, &fingerprint, Duration::from_secs(10));
     tls.write_all(request("1", &format!("\"type\":\"pair\",\"code\":\"{code}\"")).as_bytes())
         .unwrap();

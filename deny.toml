@@ -46,11 +46,13 @@ wrappers = []
 [advisories]
 yanked = "deny"
 unmaintained = "workspace"
-# NOTE: `cargo deny check advisories` is not currently wired into ci/license-gate.sh. The
-# workspace today carries pre-existing RUSTSEC vulnerabilities in rustls/rustls-webpki/time that
-# need a dependency upgrade (a separate piece of work, not a licence-gate change) before this
-# check can be enforced in CI without failing every PR on unrelated grounds. `check bans` and
-# `check licenses` are enforced; this table documents intended policy for when that upgrade lands.
+# `cargo deny check advisories` is wired into ci/license-gate.sh alongside `check bans` and
+# `check licenses`. It used to be left out: the workspace carried pre-existing RUSTSEC
+# vulnerabilities in rustls/rustls-webpki/time (RUSTSEC-2026-0009, -0285, -0346, -0348, -0349,
+# -0382) that a straight `cargo update` could not clear on its own -- `time`'s fix needed a Rust
+# newer than the workspace's then-declared `rust-version`, so the resolver would not select it
+# (see Cargo.toml's own comment on `rust-version`). Now that the floor is raised and the
+# dependency graph is clean, enforcing this here is what keeps it that way.
 
 [sources]
 unknown-registry = "deny"

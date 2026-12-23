@@ -24,7 +24,11 @@ exclude = ["spikes/s1-compositing/ui"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+# 1.88, not edition 2024's own 1.85 floor: the patched `time` release that clears RUSTSEC-2026-0009
+# (see deny.toml's [advisories] and ci/license-gate.sh) needs it. CI itself always builds with
+# whatever `stable` currently is (rust.yml's dtolnay/rust-toolchain@stable), so this only tightens
+# the promise made to anyone building against this workspace's declared floor, not what CI runs.
+rust-version = "1.88"
 license = "MPL-2.0"
 repository = "https://github.com/CosmicGrub/Media-server-"
 

@@ -129,14 +129,27 @@ fi
 # ── 4. Rust dependency bans (deny.toml [bans], including the openssl ban) ──────────────────────────
 # `check licenses` above only evaluates the [licenses] table -- it never touches [bans], so the
 # openssl ban and the rest of deny.toml's bans policy would otherwise be dead configuration that
-# CI never runs. advisories ([advisories]) is deliberately not run here yet; see the NOTE in
-# deny.toml.
+# CI never runs.
 check
 if command -v cargo-deny >/dev/null 2>&1 || cargo deny --version >/dev/null 2>&1; then
   if (cd "$ROOT" && cargo deny check bans 2>&1 | tail -20); then
     pass "cargo-deny bans policy satisfied"
   else
     fail "cargo-deny found a bans policy violation"
+  fi
+else
+  info "cargo-deny not installed; skipping (install with: cargo install cargo-deny)"
+fi
+
+# ── 5. Rust dependency advisories (deny.toml [advisories]) ─────────────────────────────────────────
+# Catches yanked crates and published RUSTSEC vulnerabilities in the dependency graph -- see the
+# comment on [advisories] in deny.toml for why this was not always enforced here.
+check
+if command -v cargo-deny >/dev/null 2>&1 || cargo deny --version >/dev/null 2>&1; then
+  if (cd "$ROOT" && cargo deny check advisories 2>&1 | tail -20); then
+    pass "cargo-deny advisories policy satisfied"
+  else
+    fail "cargo-deny found an advisories policy violation"
   fi
 else
   info "cargo-deny not installed; skipping (install with: cargo install cargo-deny)"

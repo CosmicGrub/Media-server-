@@ -55,19 +55,20 @@ impl ServerCert {
         let key_path = dir.join("tls-key.der");
         let expiry_path = dir.join("tls-cert-expires.txt");
 
-        if let (Ok(cert_der), Ok(key_der)) = (std::fs::read(&cert_path), std::fs::read(&key_path)) {
-            if !cert_der.is_empty() && !key_der.is_empty() {
-                // Missing, unreadable, unparsable, or too large to represent as a `SystemTime` at
-                // all (a corrupted or hand-edited sidecar, a torn write) is all the same outcome
-                // here: unknown expiry, not a fabricated date and never a reason to fail loading an
-                // otherwise-good cert -- see `expiry_from_secs`, which is what keeps a value that
-                // merely parses as a valid `u64` from overflowing straight into a startup panic.
-                let expires_at = std::fs::read_to_string(&expiry_path)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .and_then(expiry_from_secs);
-                return Ok(Self { cert_der, key_der, expires_at });
-            }
+        if let (Ok(cert_der), Ok(key_der)) = (std::fs::read(&cert_path), std::fs::read(&key_path))
+            && !cert_der.is_empty()
+            && !key_der.is_empty()
+        {
+            // Missing, unreadable, unparsable, or too large to represent as a `SystemTime` at
+            // all (a corrupted or hand-edited sidecar, a torn write) is all the same outcome
+            // here: unknown expiry, not a fabricated date and never a reason to fail loading an
+            // otherwise-good cert -- see `expiry_from_secs`, which is what keeps a value that
+            // merely parses as a valid `u64` from overflowing straight into a startup panic.
+            let expires_at = std::fs::read_to_string(&expiry_path)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .and_then(expiry_from_secs);
+            return Ok(Self { cert_der, key_der, expires_at });
         }
 
         // No hostname to speak of on a home LAN; the subject name is never checked by a client that
@@ -149,6 +150,14 @@ impl ServerCert {
     }
 
     /// Build a rustls server config that presents this certificate to every connection.
+    ///
+    /// `ServerConfig::builder()` is deprecated in favor of `builder_with_provider()`, which takes
+    /// the provider explicitly instead of reading whatever [`install_crypto_provider`] last
+    /// installed process-wide -- but switching away from that install-once/build-later shape here
+    /// would mean every caller now has to get a provider handle to this call, for a deprecation
+    /// whose only consequence today is "would need `aws-lc-rs`, not `ring`, to add post-quantum
+    /// support" (see `install_crypto_provider`). Not a path change worth making as a side effect.
+    #[allow(deprecated)]
     pub fn server_config(&self) -> Result<Arc<rustls::ServerConfig>, String> {
         let cert_chain = vec![CertificateDer::from(self.cert_der.clone())];
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone()));
@@ -191,6 +200,15 @@ fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 /// up several servers) is harmless — a second install failing because one is already there is exactly
 /// the outcome that makes this safe to call unconditionally rather than threading a "have I already
 /// done this" flag through every caller.
+///
+/// `ring::default_provider()` is deprecated: it has no post-quantum key exchange, unlike the
+/// `aws-lc-rs` backend's. That is a real property to want eventually, but adopting it means a
+/// different native crypto dependency workspace-wide, not a one-line swap here -- this server's own
+/// threat model is a self-signed cert pinned over trust-on-first-use on a home LAN (see this
+/// module's own doc comment), not resistance to a future quantum adversary recording today's
+/// traffic. Staying on `ring` for now is a deliberate choice, not an oversight; allowed rather than
+/// silently worked around so the next person who touches this sees exactly why.
+#[allow(deprecated)]
 pub fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
